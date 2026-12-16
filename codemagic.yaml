@@ -1,0 +1,59 @@
+workflows:
+  ios-unsigned:
+    name: NiuNiu iOS 15 unsigned IPA
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Check interaction source contracts
+        script: |
+          python3 tools/check-hit-regions.py
+          python3 tools/check-teen-removal.py
+      - name: Install xcodegen
+        script: |
+          brew install xcodegen
+      - name: Show toolchain
+        script: |
+          uname -m
+          echo "DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)}"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build official IJK and FFmpeg from source
+        script: |
+          bash tools/build-ijk.sh
+      - name: Verify IJK framework and sources
+        script: |
+          bash tools/verify-ijk.sh
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+      - name: Build iPhone application
+        script: |
+          mkdir -p build/ijk-logs
+          set -o pipefail
+          if ! xcodebuild -quiet -project NiuNiu.xcodeproj -scheme NiuNiu \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
+            ENABLE_BITCODE=NO build > build/ijk-logs/app-build.log 2>&1; then
+            tail -n 120 build/ijk-logs/app-build.log
+            exit 1
+          fi
+      - name: Verify application dependencies and rpath
+        script: |
+          bash tools/verify-ijk.sh --app build/Build/Products/Release-iphoneos/NiuNiu.app
+      - name: Package unsigned IPA
+        script: |
+          mkdir -p package/Payload
+          cp -R build/Build/Products/Release-iphoneos/NiuNiu.app package/Payload/
+          bash tools/verify-ijk.sh --app package/Payload/NiuNiu.app
+          cd package
+          zip -qry ../NiuNiu-unsigned.ipa Payload
+          cd ..
+          shasum -a 256 NiuNiu-unsigned.ipa > NiuNiu-unsigned.ipa.sha256
+          cat NiuNiu-unsigned.ipa.sha256
+    artifacts:
+      - NiuNiu-unsigned.ipa
+      - NiuNiu-unsigned.ipa.sha256
+      - build/ijk-logs

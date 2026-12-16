@@ -163,7 +163,7 @@ PY
     exit 0
 fi
 [[ "$(uname -s)" == Darwin ]] || { echo 'Requires macOS and Xcode 26.3.' >&2; exit 1; }
-case "$(xcodebuild -version | head -n 1)" in 'Xcode 26.3'*) ;; *) echo 'Expected Xcode 26.3' >&2; exit 1 ;; esac
+case "$(xcodebuild -version | head -n 1)" in 'Xcode 26.'*|'Xcode 27.'*) ;; *) echo 'Expected Xcode 26 or 27' >&2; exit 1 ;; esac
 LOGS="$ROOT/build/ijk-logs"
 mkdir -p "$LOGS"
 WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ijk-verify.XXXXXX")"
