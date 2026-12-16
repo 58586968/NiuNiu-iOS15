@@ -11,7 +11,7 @@ if [[ "${1:-}" == --print-lock ]]; then
     exit 0
 fi
 [[ "$(uname -s)" == Darwin ]] || { echo 'Requires macOS and Xcode.' >&2; exit 1; }
-[[ "$(xcodebuild -version | head -n 1)" == 'Xcode 26.3' ]] || { echo 'Requires Xcode 26.3; select DEVELOPER_DIR explicitly.' >&2; exit 1; }
+case "$(xcodebuild -version | head -n 1)" in 'Xcode 26.3'*) ;; *) echo 'Requires Xcode 26.3; select DEVELOPER_DIR explicitly.' >&2; exit 1 ;; esac
 LOGS="$ROOT/build/ijk-logs"
 mkdir -p "$LOGS" "$ROOT/Vendor"
 WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ijk-source.XXXXXX")"
