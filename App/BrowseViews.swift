@@ -370,6 +370,7 @@ struct MainTabView: View {
         }
         .tint(BrowseTheme.accent)
         .background(BrowseTheme.background)
+        .background(SystemTabBarHider().frame(width: 0, height: 0).allowsHitTesting(false))
         .task(id: "\(account.token)|\(selection)|\(scenePhase)") {
             unreadCount = 0
             guard account.isLoggedIn, scenePhase == .active else { return }
@@ -491,13 +492,13 @@ private struct BrowseTopBar: View {
                     }
                 }
             }.buttonStyle(BrowsePressStyle()).accessibilityLabel("搜索影片、剧集")
-            NavigationLink(destination: DownloadsView()) {
+            NavigationLink(destination: DownloadsView().navigationBarHidden(false)) {
                 Image(systemName: "arrow.down.to.line").font(.body.weight(.semibold)).frame(width: 44, height: 44).glassBackground(in: Circle())
             }.buttonStyle(BrowsePressStyle()).accessibilityLabel("下载管理")
-            NavigationLink(destination: SavedLibraryView(kind: .history)) {
+            NavigationLink(destination: SavedLibraryView(kind: .history).navigationBarHidden(false)) {
                 Image(systemName: "clock").font(.body.weight(.semibold)).frame(width: 44, height: 44).glassBackground(in: Circle())
             }.buttonStyle(BrowsePressStyle()).accessibilityLabel("观看历史")
-            NavigationLink(destination: MessagesView()) {
+            NavigationLink(destination: MessagesView().navigationBarHidden(false)) {
                 Image(systemName: "bell").font(.body.weight(.semibold)).frame(width: 44, height: 44).glassBackground(in: Circle())
             }.buttonStyle(BrowsePressStyle()).accessibilityLabel("消息通知")
         }
@@ -1241,7 +1242,7 @@ struct CategoryVideosView: View {
         .onChange(of: context) { _ in visited = []; pageFilters = [:]; rememberPage() }
         .background(BrowseTheme.background)
         .navigationBarTitleDisplayMode(.inline)
-        
+        .navigationBarHidden(false)
         .sheet(isPresented: $showFilters) {
             NavigationStack {
                 ScrollView {
@@ -1836,12 +1837,12 @@ struct ProfileView: View {
         ScrollView {
             VStack(spacing: 11) {
                 if account.isLoggedIn {
-                    NavigationLink(destination: AccountProfileView()) { profileHeader }
+                    NavigationLink(destination: AccountProfileView().navigationBarHidden(false)) { profileHeader }
                 } else {
                     Button { showLogin = true } label: { profileHeader }.buttonStyle(BrowsePressStyle())
                 }
                 if showsMemberCard {
-                    NavigationLink(destination: MemberCenterView()) {
+                    NavigationLink(destination: MemberCenterView().navigationBarHidden(false)) {
                         HStack(spacing: 12) {
                             Image(systemName: "crown.fill").font(.system(size: 28)).foregroundStyle(Color(red: 0.94, green: 0.78, blue: 0.48))
                             VStack(alignment: .leading, spacing: 6) {
@@ -1882,7 +1883,7 @@ struct ProfileView: View {
             }.background(Color(uiColor: .systemGroupedBackground))
         }
         .navigationTitle("我").navigationBarTitleDisplayMode(.inline)
-        
+        .navigationBarHidden(true)
         .sheet(isPresented: $showLogin) {
             NavigationStack {
                 LoginView()
@@ -1927,13 +1928,13 @@ struct ProfileView: View {
             Text("常用功能").font(.system(size: 16, weight: .bold)).padding(.horizontal, 16).padding(.vertical, 10)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 4), spacing: 10) {
                 NavigationLink(destination: ProfileFavoritesView()) { ProfileFunctionLabel(title: "我的收藏", image: "ProfileFavorite") }
-                NavigationLink(destination: DownloadsView()) { ProfileFunctionLabel(title: "我的下载", image: "ProfileDownload") }
+                NavigationLink(destination: DownloadsView().navigationBarHidden(false)) { ProfileFunctionLabel(title: "我的下载", image: "ProfileDownload") }
                 Button { NiuNiuShare.present(url: URL(string: "https://www.xinniuniushipin.com/")!, subject: "牛牛视频", message: "快来牛牛视频发现喜欢的影片") } label: {
                     ProfileFunctionLabel(title: "分享APP", image: "ProfileShare")
                 }
-                NavigationLink(destination: MessagesView()) { ProfileFunctionLabel(title: "消息评论", image: "ProfileMessage") }
-                NavigationLink(destination: FeedbackView()) { ProfileFunctionLabel(title: "意见反馈", image: "ProfileFeedback") }
-                NavigationLink(destination: SettingsView()) { ProfileFunctionLabel(title: "设置", image: "ProfileSettings") }
+                NavigationLink(destination: MessagesView().navigationBarHidden(false)) { ProfileFunctionLabel(title: "消息评论", image: "ProfileMessage") }
+                NavigationLink(destination: FeedbackView().navigationBarHidden(false)) { ProfileFunctionLabel(title: "意见反馈", image: "ProfileFeedback") }
+                NavigationLink(destination: SettingsView().navigationBarHidden(false)) { ProfileFunctionLabel(title: "设置", image: "ProfileSettings") }
                 Color.clear.frame(height: 64).accessibilityHidden(true)
                 Color.clear.frame(height: 64).accessibilityHidden(true)
             }.padding(.horizontal, 13).padding(.bottom, 6)
@@ -2013,7 +2014,7 @@ private struct ProfileFavoritesView: View {
             if local { SavedLibraryView(kind: .favorites) }
             else { AccountLibraryView() }
         }.navigationTitle("我的收藏").navigationBarTitleDisplayMode(.inline)
-            
+            .navigationBarHidden(false)
     }
 }
 
@@ -2022,10 +2023,10 @@ private struct ProfileHistoryView: View {
     var body: some View {
         SavedLibraryView(kind: .history)
             .navigationTitle("播放历史").navigationBarTitleDisplayMode(.inline)
-            
+            .navigationBarHidden(false)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    NavigationLink(destination: AccountLibraryView()) {
+                    NavigationLink(destination: AccountLibraryView().navigationBarHidden(false)) {
                         Text("云历史")
                     }
                 }
@@ -2085,4 +2086,34 @@ struct SavedLibraryView: View {
             Button("清空观看历史", role: .destructive) { library.clearHistory() }
         }
     }
+}
+
+/// iOS 15 has no `.toolbar(.hidden, for: .tabBar)`. Traverse the live UIKit
+/// hierarchy and hide the UITabBar that SwiftUI.TabView creates, because the
+/// app renders its own capsule tab bar on the navigation roots.
+@MainActor
+private struct SystemTabBarHider: UIViewControllerRepresentable {
+    final class Controller: UIViewController {
+        override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); hideSystemTabBar() }
+        override func viewWillLayoutSubviews() { super.viewWillLayoutSubviews(); hideSystemTabBar() }
+        func hideSystemTabBar() {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let root = view.window?.rootViewController
+                ?? scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow })?.rootViewController
+            guard let root else { return }
+            if let tab = Self.findTabBar(root), !tab.tabBar.isHidden {
+                tab.tabBar.isHidden = true
+            }
+        }
+        private static func findTabBar(_ controller: UIViewController) -> UITabBarController? {
+            if let tab = controller as? UITabBarController { return tab }
+            for child in controller.children {
+                if let found = findTabBar(child) { return found }
+            }
+            if let presented = controller.presentedViewController, let found = findTabBar(presented) { return found }
+            return nil
+        }
+    }
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) { controller.hideSystemTabBar() }
 }

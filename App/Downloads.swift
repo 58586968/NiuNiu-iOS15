@@ -1189,7 +1189,7 @@ private struct OfflinePlaybackSelection: Identifiable {
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
-            
+            .navigationBarHidden(fullScreen)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
             .statusBarHidden(fullScreen)
             .onAppear { playback.load(url) }

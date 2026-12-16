@@ -7,6 +7,9 @@ final class NiuNiuApplicationDelegate: NSObject, UIApplicationDelegate {
         PlaybackController.releasePlaybackResource = { url in
             SpecialSourceResolver.shared.releasePlayback(url: url)
         }
+        // The app draws its own floating capsule tab bar; TabView's system
+        // UITabBar would otherwise appear as a duplicate bar on iOS 15.
+        UITabBar.appearance().isHidden = true
         return true
     }
     func application(_ application: UIApplication,

@@ -95,8 +95,14 @@ extension EnvironmentValues {
             setPresented = nil
             didDismiss = nil
             orientationFailure = nil
-            didDismantle?()
-            didDismantle = nil
+            // iOS 15 invokes dismantleUIViewController from inside SwiftUI's
+            // view-graph teardown (UIKitNavigationBridge pop). Mutating @State in
+            // that window re-enters AttributeGraph and aborts on the Swift
+            // exclusivity check. Run the cleanup after the update finishes.
+            if let teardown = didDismantle {
+                didDismantle = nil
+                DispatchQueue.main.async { teardown() }
+            }
         }
 
         func attachInline() {

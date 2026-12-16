@@ -104,8 +104,7 @@ struct SearchMorphHost: ViewModifier {
         .environment(\.searchMorphNamespace, namespace)
         // A single inline chrome is owned by the overlay, never a sheet or a
         // second navigation stack. Detail destinations retain their own toolbar.
-        
-        
+        .navigationBarHidden(true)
         .preference(key: MainTabSearchExpandedKey.self, value: presentation.expanded)
         .task(id: presentation.expanded) {
             guard presentation.expanded else { return }

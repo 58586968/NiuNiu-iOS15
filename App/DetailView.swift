@@ -107,7 +107,7 @@ import UIKit
             }
         }
         
-        
+        .navigationBarHidden(true)
         .simultaneousGesture(edgeBackGesture(fullscreenHost: false))
         .task {
             configureCallbacks()
@@ -298,7 +298,7 @@ import UIKit
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
                     ForEach(value.components(separatedBy: CharacterSet(charactersIn: ",，/、")).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }, id: \.self) { name in
-                        NavigationLink(name) { DetailPeopleSearch(query: name) }.buttonStyle(.bordered)
+                        NavigationLink(name) { DetailPeopleSearch(query: name).navigationBarHidden(false) }.buttonStyle(.bordered)
                     }
                 }
             }
