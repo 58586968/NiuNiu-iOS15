@@ -7,11 +7,24 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+      - name: Select Xcode 26.3
+        shell: bash
+        run: |
+          for d in /Applications/Xcode_26.3.app /Applications/Xcode_26.3.0.app; do
+            if [ -d "$d/Contents/Developer" ]; then
+              echo "DEVELOPER_DIR=$d/Contents/Developer" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+          if [ -z "${DEVELOPER_DIR:-}" ]; then
+            d="$(ls -d /Applications/Xcode_26.3*.app 2>/dev/null | head -n 1)"
+            test -n "$d"
+            echo "DEVELOPER_DIR=$d/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          cat "$GITHUB_ENV"
       - name: Check interaction source contracts
         run: |
           python3 tools/check-hit-regions.py
@@ -21,10 +34,13 @@ jobs:
         id: toolchain
         shell: bash
         run: |
-          test "$(uname -m)" = arm64
           test -d "$DEVELOPER_DIR"
-          test "$(xcodebuild -version | head -n 1)" = 'Xcode 26.3'
-          echo "identity=$(xcodebuild -version | shasum -a 256 | cut -c1-16)-$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_OUTPUT"
+          v="$(xcodebuild -version | head -n 1)"
+          case "$v" in
+            "Xcode 26.3"*) ;;
+            *) echo "Expected Xcode 26.3, got: $v"; exit 1 ;;
+          esac
+          echo "identity=$(uname -m)-$(xcodebuild -version | shasum -a 256 | cut -c1-16)-$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_OUTPUT"
       - name: Cache pinned official IJK framework and corresponding source
         id: ijk-cache
         uses: actions/cache@v4
