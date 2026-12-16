@@ -217,9 +217,19 @@ extension EnvironmentValues {
         let mask: UIInterfaceOrientationMask = landscape ? .landscapeRight : .portrait
         guard mask != orientationMask else { return }
         orientationMask = mask
-        setNeedsUpdateOfSupportedInterfaceOrientations()
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { [weak self] error in
-            self?.orientationFailure?("系统未允许此屏幕方向：\(error.localizedDescription)")
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { [weak self] error in
+                self?.orientationFailure?("系统未允许此屏幕方向：\(error.localizedDescription)")
+            }
+        } else {
+            // iOS 15 fallback: ask UIKit to rotate the presented controller.
+            let target: UIInterfaceOrientation = landscape ? .landscapeRight : .portrait
+            UIDevice.current.setValue(target.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+            if view.window?.windowScene?.interfaceOrientation != target {
+                orientationFailure?("系统未允许此屏幕方向")
+            }
         }
     }
     func restorePortrait(completion: @escaping () -> Void) {

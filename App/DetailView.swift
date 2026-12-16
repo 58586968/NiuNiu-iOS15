@@ -817,10 +817,13 @@ import UIKit
                     guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 10 * 1024 * 1024 else { throw APIError.invalidResponse }
                     image = UIImage(data: data)
                 }
-                let renderer = ImageRenderer(content: DetailPoster(video: video, image: image, appURL: url).frame(width: 360))
-                renderer.scale = 2
-                guard let rendered = renderer.uiImage else { throw APIError.invalidResponse }
-                items.insert(rendered, at: 0)
+                if #available(iOS 16.0, *) {
+                    let renderer = ImageRenderer(content: DetailPoster(video: video, image: image, appURL: url).frame(width: 360))
+                    renderer.scale = 2
+                    if let rendered = renderer.uiImage { items.insert(rendered, at: 0) }
+                } else if let rendered = LegacyPosterRenderer.render(DetailPoster(video: video, image: image, appURL: url).frame(width: 360)) {
+                    items.insert(rendered, at: 0)
+                }
             }
             shareItems = items; sheet = .share
         } catch { notice = "分享准备失败：\(error.localizedDescription)" }
@@ -843,6 +846,26 @@ private struct DetailShareSheet: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
+@MainActor
+private enum LegacyPosterRenderer {
+    static func render<V: View>(_ view: V) -> UIImage? {
+        let controller = UIHostingController(rootView: view)
+        controller.view.backgroundColor = .white
+        let width: CGFloat = 360
+        let height = max(1, ceil(controller.sizeThatFits(in: CGSize(width: width, height: 2000)).height))
+        let size = CGSize(width: width, height: height)
+        controller.view.bounds = CGRect(origin: .zero, size: size)
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            controller.view.layer.render(in: context.cgContext)
+        }
+    }
+}
+
 private struct DetailPoster: View {
     let video: Video
     let image: UIImage?

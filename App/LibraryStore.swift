@@ -30,7 +30,6 @@ final class LibraryStore: ObservableObject {
         if defaults.bool(forKey: "niuniu.incognito") {
             clearHistory()
             clearSearches()
-            APIClient.shared.setTeenMode(true)
         }
     }
 
