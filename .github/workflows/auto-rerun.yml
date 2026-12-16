@@ -1,0 +1,30 @@
+name: Auto-rerun build on macOS runner shortage
+on:
+  workflow_run:
+    workflows: ["Build unsigned iOS application"]
+    types: [completed]
+permissions:
+  actions: write
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 12
+    steps:
+      - name: Rerun only when no runner was acquired
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          jobs_json=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest")
+          echo "$jobs_json" | jq -r '.jobs[] | "job=\(.name) conclusion=\(.conclusion) runner_id=\(.runner_id) steps=\(.steps|length)"'
+          bad=$(echo "$jobs_json" | jq '[.jobs[] | select(.conclusion != "cancelled" or (.steps|length) > 0)] | length')
+          if [ "$bad" -ne 0 ]; then
+            echo "Failure is not a runner-shortage cancellation; not rerunning."
+            exit 0
+          fi
+          gh api "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs" -X POST
+          echo "Rerun requested for run $RUN_ID (attempt ${{ github.event.workflow_run.run_attempt }})"
