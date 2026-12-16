@@ -1983,10 +1983,7 @@ private struct ProfileHistoryTile: View {
         NavigationLink(destination: DetailView(videoID: video.id)) {
             VStack(alignment: .leading, spacing: 4) {
                 GeometryReader { geometry in
-                    AsyncImage(url: URL(string: video.poster)) { phase in
-                        if let image = phase.image { image.resizable().scaledToFill() }
-                        else { Color(uiColor: .tertiarySystemFill) }
-                    }.frame(width: geometry.size.width, height: 64).clipped()
+                    PosterThumbnail(url: video.poster).frame(width: geometry.size.width, height: 64)
                 }.frame(height: 64).clipShape(RoundedRectangle(cornerRadius: 8))
                     .overlay(alignment: .bottomTrailing) {
                         Text(time).font(.system(size: 11)).foregroundStyle(.white).padding(.horizontal, 4).padding(.vertical, 1)

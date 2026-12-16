@@ -88,7 +88,7 @@ final class APIClient {
     /// Teen mode is removed from the product. `y=0` requests the full catalogue
     /// from the service; nothing in the app can re-enable the restricted policy.
     private var protocolHeaders: [String: String] {
-        ["p": "android", "pkg": "com.qingbian.jz", "v": "1.6.2", "y": "0", "d": deviceID,
+        ["p": "android", "pkg": "com.qingbian.jz", "v": "1.7.0", "y": "0", "d": deviceID,
          "t": token, "product": UIDevice.current.model, "os": UIDevice.current.systemVersion]
     }
 

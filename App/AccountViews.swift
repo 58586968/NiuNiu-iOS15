@@ -1349,9 +1349,7 @@ public struct AccountLibraryView: View {
     }
     private func libraryRow(_ row: AccountLibraryRow) -> some View {
         HStack(spacing: 12) {
-            AsyncImage(url: AccountJSON.webURL(row.poster)) { image in image.resizable().scaledToFill() } placeholder: {
-                Image(systemName: "film").foregroundStyle(.secondary)
-            }.frame(width: 52, height: 70).clipped().cornerRadius(6).contentShape(Rectangle())
+            PosterThumbnail(url: row.poster).frame(width: 52, height: 70).clipShape(RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
             VStack(alignment: .leading, spacing: 6) { Text(row.title); Text(row.subtitle).font(.caption).foregroundStyle(.secondary) }
         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
     }

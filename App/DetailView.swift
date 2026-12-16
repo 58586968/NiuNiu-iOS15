@@ -367,8 +367,8 @@ import UIKit
             ForEach(related) { item in
                 NavigationLink(destination: DetailView(videoID: item.id)) {
                     HStack {
-                        AsyncImage(url: URL(string: item.poster)) { image in image.resizable().scaledToFill() } placeholder: { Color.secondary.opacity(0.1) }
-                            .frame(width: 55, height: 76).clipped().clipShape(RoundedRectangle(cornerRadius: 6))
+                        PosterThumbnail(url: item.poster)
+                            .frame(width: 55, height: 76).clipShape(RoundedRectangle(cornerRadius: 6))
                             .contentShape(Rectangle())
                         VStack(alignment: .leading) { Text(item.name); Text(item.remark).font(.caption).foregroundStyle(.secondary) }
                         Spacer(); Image(systemName: "chevron.right")
@@ -813,9 +813,7 @@ import UIKit
             if poster, let video {
                 var image: UIImage?
                 if let posterURL = URL(string: video.poster), ["https", "http"].contains(posterURL.scheme?.lowercased() ?? "") {
-                    let (data, response) = try await BoundedHTTP.data(for: URLRequest(url: posterURL), session: .shared, limit: 10 * 1024 * 1024)
-                    guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 10 * 1024 * 1024 else { throw APIError.invalidResponse }
-                    image = UIImage(data: data)
+                    image = await PosterImagePipeline.shared.image(url: posterURL, pixels: 1080, visible: false)
                 }
                 if #available(iOS 16.0, *) {
                     let renderer = ImageRenderer(content: DetailPoster(video: video, image: image, appURL: url).frame(width: 360))

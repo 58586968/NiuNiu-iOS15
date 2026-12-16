@@ -54,7 +54,10 @@ struct NiuNiuApp: App {
                 .environment(\.liuyunGlassConfiguration, GlassConfiguration(opacity: GlassAppearance.normalized(glassOpacity)))
                 .onAppear { GlassAppearance.migrate() }
                 .onChange(of: glassOpacity) { _ in GlassAppearance.migrate() }
-                .task { await catalog.load() }
+                .task {
+                    Task { await PosterRuleStore.shared.prefetch() }
+                    await catalog.load()
+                }
         }
     }
 }

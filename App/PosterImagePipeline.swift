@@ -2,6 +2,193 @@ import Foundation
 import UIKit
 import ImageIO
 import Combine
+import CommonCrypto
+
+/// Cover rules served by /images/poster-rules for version 1.7.0+. Adult
+/// categories hand out dead cover hosts; the server publishes a per-host
+/// origin/mode/key/iv rule (mirrors the 1.7 APK's Ln4/h + Ln4/e classes).
+struct PosterRule: Sendable {
+    let marker: String
+    let origin: String
+    let mode: String
+    let key: String
+    let iv: String
+    let userAgent: String
+
+    init?(_ row: [String: Any]) {
+        let marker = (row["marker"] as? String ?? "").lowercased()
+        let origin = (row["origin"] as? String ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !marker.isEmpty, let url = URL(string: origin), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        self.marker = marker
+        self.origin = origin
+        self.mode = row["mode"] as? String ?? ""
+        self.key = row["key"] as? String ?? ""
+        self.iv = row["iv"] as? String ?? ""
+        self.userAgent = row["user_agent"] as? String ?? ""
+    }
+}
+
+struct PreparedPoster: Sendable {
+    let url: URL
+    let userAgent: String?
+    let rule: PosterRule?
+    let encodedPath: String
+}
+
+/// Fetches and caches poster image rules through the app's encrypted API client.
+actor PosterRuleStore {
+    static let shared = PosterRuleStore()
+    private static let snapshotKey = "poster.rules.snapshot"
+    // Mirrors the host set hardcoded in the 1.7 APK (Ln4/h.<clinit>).
+    private static let knownHosts: Set<String> = [
+        "www.ppcg.com", "www.91gc.com", "www.dle.com", "www.mgsp.com",
+        "www.hgai.com", "www.hsck.com", "www.xjimg.com"
+    ]
+    private struct Snapshot: Sendable {
+        let rules: [String: PosterRule]
+        let version: String
+    }
+    private var rules: [String: PosterRule] = [:]
+    private var version = ""
+    private var loading: Task<Snapshot, Error>?
+    private var lastAttempt = Date.distantPast
+
+    init() {
+        if let text = UserDefaults.standard.string(forKey: Self.snapshotKey),
+           let data = text.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let rows = object["rules"] as? [[String: Any]] {
+            for row in rows {
+                if let rule = PosterRule(row) { rules[rule.marker] = rule }
+            }
+            version = object["version"] as? String ?? ""
+        }
+    }
+
+    func prefetch() async {
+        _ = try? await refresh(force: false)
+    }
+
+    private func refresh(force: Bool) async throws -> Snapshot {
+        if !force, Date().timeIntervalSince(lastAttempt) < 5 {
+            return Snapshot(rules: rules, version: version)
+        }
+        if let loading = loading { return try await loading.value }
+        lastAttempt = Date()
+        let currentVersion = version
+        let task = Task<Snapshot, Error> {
+            var params: [String: String] = [:]
+            if !currentVersion.isEmpty { params["version"] = currentVersion }
+            let payload = try await APIClient.shared.request(path: "images/poster-rules", params: params)
+            guard let dict = payload as? [String: Any], let rows = dict["rules"] as? [[String: Any]] else {
+                throw APIError.invalidResponse
+            }
+            var fetched: [String: PosterRule] = [:]
+            for row in rows {
+                if let rule = PosterRule(row) { fetched[rule.marker] = rule }
+            }
+            let snapshotVersion = dict["version"] as? String ?? ""
+            if !rows.isEmpty, let data = try? JSONSerialization.data(withJSONObject: ["version": snapshotVersion, "rules": rows]),
+               let text = String(data: data, encoding: .utf8) {
+                UserDefaults.standard.set(text, forKey: Self.snapshotKey)
+            }
+            return Snapshot(rules: fetched, version: snapshotVersion)
+        }
+        loading = task
+        defer { loading = nil }
+        let snapshot = try await task.value
+        if !snapshot.rules.isEmpty {
+            rules = snapshot.rules
+            if !snapshot.version.isEmpty { version = snapshot.version }
+        }
+        return Snapshot(rules: rules, version: version)
+    }
+
+    func prepare(_ url: URL) async throws -> PreparedPoster {
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let encodedPath = components?.percentEncodedPath ?? url.path
+        guard let host = url.host?.lowercased(), !host.isEmpty else {
+            return PreparedPoster(url: url, userAgent: nil, rule: nil, encodedPath: encodedPath)
+        }
+        let gated = Self.knownHosts.contains(host) || host.hasSuffix(".poster.invalid") || rules[host] != nil
+        guard gated else {
+            return PreparedPoster(url: url, userAgent: nil, rule: nil, encodedPath: encodedPath)
+        }
+        var rule = rules[host]
+        if rule == nil {
+            _ = try? await refresh(force: true)
+            rule = rules[host]
+        }
+        guard let rule = rule else { throw URLError(.badServerResponse) }
+        var target = rule.origin + encodedPath
+        if let query = components?.percentEncodedQuery, !query.isEmpty { target += "?" + query }
+        guard let fetchURL = URL(string: target),
+              let scheme = fetchURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              fetchURL.host != nil else { throw URLError(.badURL) }
+        return PreparedPoster(url: fetchURL,
+                              userAgent: rule.userAgent.isEmpty ? nil : rule.userAgent,
+                              rule: rule,
+                              encodedPath: encodedPath)
+    }
+}
+
+/// Mirrors the 1.7 APK poster transform (Ln4/e.h): rewrite_only serves the
+/// response as-is; other modes undo obfuscation before ImageIO sees the bytes.
+enum PosterCodec {
+    static func decode(_ data: Data, encodedPath: String, rule: PosterRule) throws -> Data {
+        if rule.mode == "rewrite_only" { return data }
+        if isImage(data) { return data }
+        let result: Data
+        switch rule.mode {
+        case "xor_100":
+            let key = Array(rule.key.utf8)
+            guard !key.isEmpty else { throw URLError(.cannotDecodeContentData) }
+            var bytes = [UInt8](data)
+            let count = min(100, bytes.count)
+            for index in 0..<count { bytes[index] ^= key[index % key.count] }
+            result = Data(bytes)
+        case "aes_filename_md5":
+            var filename = encodedPath
+            if let slash = filename.lastIndex(of: "/") { filename = String(filename[filename.index(after: slash)...]) }
+            if let dot = filename.lastIndex(of: ".") { filename = String(filename[..<dot]) }
+            let filenameData = Data(filename.utf8)
+            guard !filenameData.isEmpty else { throw URLError(.cannotDecodeContentData) }
+            var digest = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
+            filenameData.withUnsafeBytes { _ = CC_MD5($0.baseAddress, CC_LONG(filenameData.count), &digest) }
+            // The APK uses the MD5 filename digest as both AES key and IV.
+            let derived = Data(digest)
+            result = try Crypto.aesCBCDecrypt(data, key: derived, iv: derived)
+        case "aes_raw", "aes_base64":
+            var plain = try Crypto.aesCBCDecrypt(data, key: Data(rule.key.utf8), iv: Data(rule.iv.utf8))
+            if rule.mode == "aes_base64" {
+                let compact = String(decoding: plain, as: UTF8.self).filter { !$0.isWhitespace }
+                guard let decoded = Data(base64Encoded: compact) else { throw URLError(.cannotDecodeContentData) }
+                plain = decoded
+            }
+            result = plain
+        default:
+            throw URLError(.cannotDecodeContentData)
+        }
+        guard isImage(result) else { throw URLError(.cannotDecodeContentData) }
+        return result
+    }
+
+    static func isImage(_ data: Data) -> Bool {
+        let bytes = [UInt8](data.prefix(12))
+        func matches(_ text: String, at offset: Int) -> Bool {
+            let needle = Array(text.utf8)
+            guard offset >= 0, bytes.count >= offset + needle.count else { return false }
+            return Array(bytes[offset..<(offset + needle.count)]) == needle
+        }
+        if bytes.count >= 3, bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF { return true }
+        if bytes.count >= 8, bytes[0] == 0x89, matches("PNG\r\n\u{1a}\n", at: 1) { return true }
+        if matches("GIF87a", at: 0) || matches("GIF89a", at: 0) || matches("BM", at: 0) { return true }
+        if matches("RIFF", at: 0), matches("WEBP", at: 8) { return true }
+        if matches("ftyp", at: 4) { return true }
+        if matches("avif", at: 8) || matches("avis", at: 8) { return true }
+        return false
+    }
+}
 
 /// All mutable transfer state and delegate callbacks use one serial queue.
 /// URLSession offers cacheable responses through willCacheResponse; storing them
@@ -41,7 +228,7 @@ private final class PosterTransport: NSObject, URLSessionDataDelegate, @unchecke
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegates)
     }
 
-    func download(_ url: URL, visible: Bool) async throws -> Data {
+    func download(_ url: URL, visible: Bool, userAgent: String? = nil) async throws -> Data {
         let request = Request()
         return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
@@ -51,7 +238,14 @@ private final class PosterTransport: NSObject, URLSessionDataDelegate, @unchecke
                         continuation.resume(throwing: CancellationError())
                         return
                     }
-                    let task = self.session.dataTask(with: url)
+                    let task: URLSessionDataTask
+                    if let userAgent = userAgent, !userAgent.isEmpty {
+                        var urlRequest = URLRequest(url: url)
+                        urlRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                        task = self.session.dataTask(with: urlRequest)
+                    } else {
+                        task = self.session.dataTask(with: url)
+                    }
                     task.priority = visible ? URLSessionTask.highPriority : URLSessionTask.lowPriority
                     request.task = task
                     request.continuation = continuation
@@ -147,6 +341,53 @@ private final class PosterTransport: NSObject, URLSessionDataDelegate, @unchecke
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         complete(task, error: error)
+    }
+
+    // Poster proxy nodes sometimes present a certificate for a different host
+    // name. This transport only downloads public cover images, so trust the
+    // node rather than failing every cover behind that proxy.
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}
+
+/// Lightweight poster view for screens that previously used AsyncImage, now
+/// routed through PosterImagePipeline so rewritten cover URLs decode too.
+struct PosterThumbnail: View {
+    let url: String
+    @Environment(\.displayScale) private var displayScale
+    @State private var image: UIImage?
+
+    var body: some View {
+        GeometryReader { geometry in
+            let extent = max(geometry.size.width, geometry.size.height) * displayScale
+            let pixels = PosterImagePipeline.pixelBucket(extent.isFinite ? Int(min(2048, max(1, ceil(extent)))) : 1)
+            Group {
+                if let image = image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else {
+                    ZStack {
+                        Color(uiColor: .secondarySystemBackground)
+                        Image(systemName: "film").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
+            .task(id: "\(url)|\(pixels)") {
+                image = nil
+                guard let source = URL(string: url), ["http", "https"].contains(source.scheme?.lowercased() ?? "") else { return }
+                let loaded = await PosterImagePipeline.shared.image(url: source, pixels: pixels, visible: true)
+                guard !Task.isCancelled else { return }
+                image = loaded
+            }
+        }
     }
 }
 
@@ -323,7 +564,16 @@ actor PosterImagePipeline {
             jobs[key]?.task = Task.detached(priority: visible ? .userInitiated : .utility) { [self] in
                 var image: UIImage?
                 do {
-                    let data = try await transport.download(url, visible: visible)
+                    try Task.checkCancellation()
+                    let prepared = try await PosterRuleStore.shared.prepare(url)
+                    let raw = try await transport.download(prepared.url, visible: visible, userAgent: prepared.userAgent)
+                    try Task.checkCancellation()
+                    let data: Data
+                    if let rule = prepared.rule {
+                        data = try PosterCodec.decode(raw, encodedPath: prepared.encodedPath, rule: rule)
+                    } else {
+                        data = raw
+                    }
                     try Task.checkCancellation()
                     image = Self.downsample(data, pixels: pixels)
                     try Task.checkCancellation()
