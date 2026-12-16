@@ -37,7 +37,10 @@ workflows:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
             ENABLE_BITCODE=NO build > build/ijk-logs/app-build.log 2>&1; then
-            tail -n 120 build/ijk-logs/app-build.log
+            echo "===== ERRORS ====="
+            grep -n -E "error:|BUILD FAILED" build/ijk-logs/app-build.log | head -n 60 || true
+            echo "===== LAST 80 LINES ====="
+            tail -n 80 build/ijk-logs/app-build.log
             exit 1
           fi
       - name: Verify application dependencies and rpath
