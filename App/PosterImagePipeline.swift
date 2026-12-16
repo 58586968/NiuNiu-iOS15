@@ -361,8 +361,32 @@ actor PosterImagePipeline {
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceThumbnailMaxPixelSize: pixels
             ] as CFDictionary
-            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
-            return UIImage(cgImage: image)
+            if let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) {
+                return UIImage(cgImage: image)
+            }
+            // The cover CDN now serves many posters as WebP. iOS 15's ImageIO
+            // can decode WebP but fails to build a thumbnail for it, which used
+            // to drop every such cover. Decode the primary image and downscale.
+            let fullOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            guard let full = CGImageSourceCreateImageAtIndex(source, 0, fullOptions) else { return nil }
+            let maxSide = max(full.width, full.height)
+            guard pixels > 0, maxSide > pixels else { return UIImage(cgImage: full) }
+            let ratio = CGFloat(pixels) / CGFloat(maxSide)
+            let width = max(1, Int((CGFloat(full.width) * ratio).rounded()))
+            let height = max(1, Int((CGFloat(full.height) * ratio).rounded()))
+            guard let context = CGContext(data: nil,
+                                          width: width,
+                                          height: height,
+                                          bitsPerComponent: 8,
+                                          bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else {
+                return UIImage(cgImage: full)
+            }
+            context.interpolationQuality = .high
+            context.draw(full, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let scaled = context.makeImage() else { return UIImage(cgImage: full) }
+            return UIImage(cgImage: scaled)
         }
     }
 }
