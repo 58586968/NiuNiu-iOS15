@@ -24,9 +24,12 @@ private final class PosterTransport: NSObject, URLSessionDataDelegate, @unchecke
 
     override init() {
         super.init()
+        // Covers may be swapped on the CDN with a long max-age; never let a
+        // previously cached placeholder ("封面暂时失效") survive an app update.
+        URLCache(memoryCapacity: 0, diskCapacity: 0, diskPath: "poster-http-v1").removeAllCachedResponses()
         let configuration = URLSessionConfiguration.default
-        configuration.urlCache = responseCache
-        configuration.requestCachePolicy = .useProtocolCachePolicy
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.httpMaximumConnectionsPerHost = 6
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil

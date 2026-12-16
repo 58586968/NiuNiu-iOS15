@@ -10,6 +10,9 @@ final class NiuNiuApplicationDelegate: NSObject, UIApplicationDelegate {
         // The app draws its own floating capsule tab bar; TabView's system
         // UITabBar would otherwise appear as a duplicate bar on iOS 15.
         UITabBar.appearance().isHidden = true
+        // Drop system image responses cached by AsyncImage / URLSession so the
+        // old placeholder covers cannot persist across app updates.
+        URLCache.shared.removeAllCachedResponses()
         return true
     }
     func application(_ application: UIApplication,
