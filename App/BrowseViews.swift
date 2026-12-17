@@ -223,7 +223,7 @@ private final class VideoPageStore: ObservableObject {
     }
 
     func load(reset: Bool, category: String, filters: [String: String] = [:], query: String? = nil,
-              shouldCommit: () -> Bool = { true }) async {
+              order: String = "time", shouldCommit: () -> Bool = { true }) async {
         if !reset && (loading || !hasMore) { return }
         if reset {
             generation = UUID()
@@ -240,7 +240,7 @@ private final class VideoPageStore: ObservableObject {
         do {
             let response: [Video]
             if let query = query {
-                response = try await APIClient.shared.search(query: query, category: category, page: nextPage)
+                response = try await APIClient.shared.search(query: query, category: category, page: nextPage, order: order)
             } else {
                 response = try await APIClient.shared.videos(category: category, page: nextPage, filters: filters)
             }
@@ -425,13 +425,15 @@ private struct MainTabRoot<Content: View>: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !searchExpanded {
                     MainTabAppearance(dark: dark, selection: $selection, badge: badge, active: active)
-                        .frame(maxWidth: 280).frame(height: 70)
-                        .background { GlassSurface(shape: Capsule(), material: .regularMaterial, dark: dark) }
-                        .clipShape(Capsule())
-                        .overlay { Capsule().stroke((dark ? Color.white : Color.black).opacity(0.12), lineWidth: 0.75).allowsHitTesting(false) }
-                        .accessibilityIdentifier("liuyun.mainTab.capsule")
-                        .padding(.horizontal, 44).padding(.vertical, 10)
+                        .frame(height: 56)
                         .frame(maxWidth: .infinity)
+                        .background {
+                            Rectangle().fill(.regularMaterial).ignoresSafeArea(edges: .bottom)
+                        }
+                        .overlay(alignment: .top) {
+                            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+                        }
+                        .accessibilityIdentifier("liuyun.mainTab.dockedBar")
                 }
             }
             
@@ -524,22 +526,25 @@ private struct ChoiceStrip: View {
     let title: String?
     let choices: [Choice]
     @Binding var selection: String
+    var compact = false
 
     var body: some View {
         HStack(spacing: 0) {
             if let title = title {
-                Text(title).font(.caption).foregroundStyle(.secondary).frame(width: 42)
+                Text(title).font(compact ? .caption2 : .caption).foregroundStyle(.secondary)
+                    .frame(width: compact ? 34 : 42)
             }
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: compact ? 4 : 8) {
                     ForEach(choices) { choice in
                         Button {
                             selection = choice.id
                         } label: {
                             Text(choice.title)
                                 // Stable metrics: selected weight must not move the measured targets.
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 13).frame(minHeight: 44)
+                                .font(compact ? .footnote.weight(.medium) : .subheadline.weight(.medium))
+                                .padding(.horizontal, compact ? 10 : 13)
+                                .frame(minHeight: compact ? 32 : 44)
                                 .foregroundStyle(selection == choice.id ? BrowseTheme.accent : Color.primary)
                                 .contentShape(Capsule())
                                 .background {
@@ -568,8 +573,8 @@ private struct ChoiceStrip: View {
                     bounds = $0
                     if !moving { lastSelectedCenter = $0[selection]?.midX ?? lastSelectedCenter }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
+                .padding(.horizontal, compact ? 5 : 8)
+                .padding(.vertical, compact ? 1 : 3)
                 .animation(reduceMotion ? .easeInOut(duration: 0.18) : .easeOut(duration: LiquidSelectionMotion.duration * LiquidSelectionMotion.travelEnd), value: selection)
                 .onChange(of: selection) { newValue in
                     let target = bounds[newValue]
@@ -622,6 +627,7 @@ private struct PosterVisibleKey: PreferenceKey {
 @MainActor
 private struct PosterView: View {
     let url: String
+    var aspectRatio: CGFloat = 0.7
     @Environment(\.displayScale) private var displayScale
     @Environment(\.browseViewportHeight) private var viewportHeight
     @Environment(\.posterCoordinateSpace) private var coordinateSpace
@@ -693,7 +699,7 @@ private struct PosterView: View {
             // belongs to this row until URL/revision changes or SwiftUI releases it.
             .onDisappear { appeared = false }
         }
-        .aspectRatio(0.7, contentMode: .fit)
+        .aspectRatio(aspectRatio, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         // Posters are decorative children of their owning NavigationLink.
         // An aspect-fill image must never intercept an adjacent card's touch.
@@ -705,10 +711,11 @@ private struct PosterView: View {
 @MainActor
 private struct VideoTile: View {
     let video: Video
+    var landscape = false
     var body: some View {
         NavigationLink(destination: DetailView(videoID: video.id)) {
             VStack(alignment: .leading, spacing: 6) {
-                PosterView(url: video.poster)
+                PosterView(url: video.poster, aspectRatio: landscape ? 16 / 9 : 0.7)
                     .overlay(alignment: .bottomTrailing) {
                         if !video.remark.isEmpty {
                             Text(video.remark).font(.caption2).lineLimit(1)
@@ -746,7 +753,7 @@ private struct VideoGrid: View {
                     ForEach(0..<columns, id: \.self) { column in
                         let index = row * columns + column
                         if index < videos.count {
-                            VideoTile(video: videos[index])
+                            VideoTile(video: videos[index], landscape: columns == 2)
                                 .modifier(BrowseAnchor(id: anchorPrefix + videos[index].id))
                                 .frame(maxWidth: .infinity)
                         } else {
@@ -891,11 +898,38 @@ private struct RecommendationGroupsFooter: View {
 
 /// Let the retained native scroll own its offset; only a changed query or an
 /// explicit refresh resets it. Visibility geometry is used solely for pagination.
+private struct SearchResultRow: View {
+    let video: Video
+    var body: some View {
+        NavigationLink(destination: DetailView(videoID: video.id)) {
+            HStack(alignment: .top, spacing: 12) {
+                PosterView(url: video.poster, aspectRatio: 16 / 9).frame(width: 132)
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(video.name).font(.headline).foregroundStyle(.primary).lineLimit(2)
+                    Text([video.year, video.area, video.category].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    if !video.remark.isEmpty {
+                        Text(video.remark).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if !video.score.isEmpty && video.score != "0" && video.score != "0.0" {
+                        Label(video.score, systemImage: "star.fill").font(.caption.bold()).foregroundStyle(.orange)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(12)
+            .background(BrowseTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+            .contentShape(Rectangle())
+        }.buttonStyle(BrowsePressStyle())
+    }
+}
+
 @MainActor
 private struct SearchResultsScroll: View {
     @ObservedObject var store: VideoPageStore
     let query: String
     let visible: Bool
+    @Binding var order: String
     let resetKey: String
     let resetRevision: Int
     let load: () -> Void
@@ -911,7 +945,16 @@ private struct SearchResultsScroll: View {
                         Color.clear.frame(height: 1).id("search.top")
                         Text("“\(query)”的搜索结果").font(.footnote).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
-                        VideoGrid(videos: store.videos, columns: 3)
+                        ChoiceStrip(title: "排序",
+                                    choices: [Choice(id: "time", title: "最新"), Choice(id: "hits", title: "最热"), Choice(id: "score", title: "评分")],
+                                    selection: $order, compact: true)
+                            .padding(.horizontal, 8)
+                        VStack(spacing: 12) {
+                            ForEach(store.videos) { video in
+                                SearchResultRow(video: video)
+                                    .modifier(BrowseAnchor(id: "search." + video.id))
+                            }
+                        }.padding(.horizontal)
                         PagingFooter(store: store, automatic: true, viewportHeight: viewport.size.height,
                                       automaticEnabled: tracking && visible, coordinateSpace: "search.results", automaticLoad: { await nextPage() }, load: load)
                         Button {
@@ -1161,7 +1204,6 @@ struct CategoryVideosView: View {
     @ObservedObject private var account = AccountStore.shared
     @State private var filters: [String: String] = ["by": "time"]
     @AppStorage("niuniu.gridColumns") private var columnCount = 3
-    @State private var showFilters = false
     @State private var visited: [String] = []
     @State private var pageFilters: [String: [String: String]] = [:]
 
@@ -1190,24 +1232,26 @@ struct CategoryVideosView: View {
                     let pageActive = active && contentActive && key == requestKey
                     ObservedVideoPage(store: BrowsePageCache.shared.page(context: context, key: key)) { store in
         BrowseScroll(resetRevision: store.scrollResetRevision, active: pageActive) {
-            VStack(spacing: 12) {
-                ChoiceStrip(title: "排序", choices: [Choice(id: "time", title: "最新"), Choice(id: "hits", title: "最热"), Choice(id: "score", title: "评分")], selection: binding("by"))
-                    .padding(.horizontal, 8)
+            VStack(spacing: 8) {
                 HStack {
                     Text(BrowseCatalog.family(category.name) ?? category.name).font(.headline)
                     Spacer()
-                    Button { showFilters = true } label: {
-                        Label("筛选", systemImage: "slider.horizontal.3").font(.caption.weight(.semibold)).frame(minHeight: 44)
-                    }.buttonStyle(BrowsePressStyle())
                     Button { columnCount = columnCount == 2 ? 3 : 2 } label: {
                         Label(columnCount == 2 ? "三列" : "两列", systemImage: columnCount == 2 ? "square.grid.3x3" : "square.grid.2x2")
-                            .font(.caption).frame(minHeight: 44)
+                            .font(.caption).frame(minHeight: 38)
                     }.buttonStyle(BrowsePressStyle()).accessibilityLabel("切换为\(columnCount == 2 ? "三" : "两")列布局")
                 }.padding(.horizontal)
-                let summary = ["class", "area", "year", "state"].compactMap { snapshot[$0] }.filter { !$0.isEmpty }.joined(separator: " · ")
-                if !summary.isEmpty {
-                    Text(summary).font(.caption).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
+                ChoiceStrip(title: "排序", choices: [Choice(id: "time", title: "最新"), Choice(id: "hits", title: "最热"), Choice(id: "score", title: "评分")], selection: Binding(get: { snapshot["by"] ?? "" }, set: { filters["by"] = $0 }), compact: true)
+                    .padding(.horizontal, 8)
+                ForEach(["class", "area", "year", "state"], id: \.self) { key in
+                    let values = options(key)
+                    if values.count > 1 {
+                        ChoiceStrip(title: ["class": "类型", "area": "地区", "year": "年份", "state": "状态"][key] ?? key,
+                                    choices: values,
+                                    selection: Binding(get: { snapshot[key] ?? "" }, set: { filters[key] = $0 }),
+                                    compact: true)
+                            .padding(.horizontal, 8)
+                    }
                 }
                 VideoGrid(videos: store.videos, columns: columnCount == 2 ? 2 : 3)
                 PagingFooter(store: store, automaticEnabled: pageActive, automaticLoad: { await load(store, filters: snapshot, reset: false, active: pageActive) }) {
@@ -1243,22 +1287,6 @@ struct CategoryVideosView: View {
         .background(BrowseTheme.background)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarHidden(false)
-        .sheet(isPresented: $showFilters) {
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text("找到更合心意的影片").font(.title2.bold())
-                        ChoiceStrip(title: "类型", choices: options("class"), selection: binding("class"))
-                        ChoiceStrip(title: "地区", choices: options("area"), selection: binding("area"))
-                        ChoiceStrip(title: "年份", choices: options("year"), selection: binding("year"))
-                        ChoiceStrip(title: "状态", choices: options("state"), selection: binding("state"))
-                        Button("重置筛选") { filters = ["by": "time"] }.buttonStyle(.bordered)
-                    }.padding()
-                }.background(BrowseTheme.background)
-                    .navigationTitle("筛选").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showFilters = false } } }
-            }
-        }
     }
 
     private func rememberPage() {
@@ -1448,6 +1476,7 @@ struct SearchView: View {
     @State private var text = ""
     @State private var submitted = ""
     @State private var categoryID = ""
+    @State private var searchOrder = "time"
     @State private var submission = 0
     @State private var requestKey: String?
     @State private var scrollResetRevision = 0
@@ -1465,7 +1494,7 @@ struct SearchView: View {
     private var selectedID: String { catalog.categories.contains(where: { $0.id == categoryID }) ? categoryID : "" }
     private var trimmedText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searchRequestKey: String {
-        "\(account.token)|\(catalog.visibilityContext)|\(submission)|\(selectedID)|\(submitted)"
+        "\(account.token)|\(catalog.visibilityContext)|\(submission)|\(selectedID)|\(searchOrder)|\(submitted)"
     }
     private var visibleSearchKey: String { "\(morphPresented)|\(searchRequestKey)" }
     private var suggestionKey: String { "\(morphPresented)|\(account.token)|\(catalog.visibilityContext)|\(trimmedText)|\(suggestionRetry)" }
@@ -1592,6 +1621,7 @@ struct SearchView: View {
                 }
             } else {
                 SearchResultsScroll(store: store, query: submitted, visible: morphPresented,
+                                     order: $searchOrder,
                                      resetKey: searchRequestKey, resetRevision: scrollResetRevision,
                                      load: {
                                          searchActionTask?.cancel()
@@ -1695,7 +1725,7 @@ struct SearchView: View {
         guard morphPresented, !Task.isCancelled, !submitted.isEmpty else { return }
         guard reset || requestKey == searchRequestKey else { return }
         let revision = activity.revision
-        await store.load(reset: reset, category: selectedID, query: submitted,
+        await store.load(reset: reset, category: selectedID, query: submitted, order: searchOrder,
                          shouldCommit: { activity.visible && activity.revision == revision })
     }
 

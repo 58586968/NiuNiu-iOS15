@@ -20,6 +20,7 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
     struct Receipt: Codable { let version: Int; let files: [Entry] }
     private let origin: URL
     private let headers: [String: String]
+    private let restrictToOrigin: Bool
     private let progress: (Int64, Int64?) -> Void
     private let lock = NSLock()
     private var counts: [Int: (Int64, Int64)] = [:]
@@ -45,8 +46,10 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
         return session
     }
 
-    init(origin: URL, headers: [String: String], progress: @escaping (Int64, Int64?) -> Void) {
-        self.origin = origin; self.headers = headers; self.progress = progress
+    init(origin: URL, headers: [String: String], restrictToOrigin: Bool = true,
+         progress: @escaping (Int64, Int64?) -> Void) {
+        self.origin = origin; self.headers = headers
+        self.restrictToOrigin = restrictToOrigin; self.progress = progress
     }
     func cancel() {
         lock.lock()
@@ -70,11 +73,23 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
             return result.partialValue
         }
     }
+    private func isSameOrigin(_ url: URL) -> Bool {
+        url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port
+    }
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        // A proxy capability must never send source credentials to another endpoint.
-        completionHandler(nil)
+        if restrictToOrigin {
+            // A proxy capability must never send source credentials to another endpoint.
+            completionHandler(nil)
+            return
+        }
+        var redirected = request
+        let redirectedSameOrigin = request.url.map { isSameOrigin($0) } ?? false
+        if !redirectedSameOrigin {
+            for key in headers.keys { redirected.setValue(nil, forHTTPHeaderField: key) }
+        }
+        completionHandler(redirected)
     }
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) { /* async download owns the temporary file */ }
@@ -90,18 +105,24 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
         progress(bytes, expected)
     }
     private func request(_ url: URL, range: Range<Int64>? = nil) throws -> URLRequest {
-        guard url.scheme == origin.scheme, url.host == origin.host, url.port == origin.port,
-              url.user == nil, url.password == nil, url.fragment == nil else {
+        let sameOrigin = isSameOrigin(url)
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil,
+              url.user == nil, url.password == nil, url.fragment == nil,
+              !restrictToOrigin || sameOrigin else {
             throw Failure("HLS 引用超出给定代理 host/port，已拒绝发送授权请求头。")
         }
         var request = URLRequest(url: url)
-        for (key, value) in headers {
-            guard !key.isEmpty, key.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "!#$%&'*+-.^_`|~".contains($0)) }),
-                  !value.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }),
-                  !["host", "content-length", "range"].contains(key.lowercased()) else {
-                throw Failure("前台下载请求头无效或包含受保护字段。")
+        // Direct remote HLS may reference segments on another CDN host; only
+        // send the caller's headers to the original origin, never cross-host.
+        if sameOrigin || restrictToOrigin {
+            for (key, value) in headers {
+                guard !key.isEmpty, key.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "!#$%&'*+-.^_`|~".contains($0)) }),
+                      !value.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }),
+                      !["host", "content-length", "range"].contains(key.lowercased()) else {
+                    throw Failure("前台下载请求头无效或包含受保护字段。")
+                }
+                request.setValue(value, forHTTPHeaderField: key)
             }
-            request.setValue(value, forHTTPHeaderField: key)
         }
         if let range = range { request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range") }
         return request

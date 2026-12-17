@@ -218,9 +218,9 @@ final class APIClient {
         return safeVideos(rows, contextCategory: category)
     }
 
-    func search(query: String, category: String, page: Int = 1) async throws -> [Video] {
+    func search(query: String, category: String, page: Int = 1, order: String = "time") async throws -> [Video] {
         // Empty type_id requests the source's global search: one request per page.
-        try await videos(category: category, page: page, filters: ["wd": query])
+        try await videos(category: category, page: page, filters: ["wd": query, "by": order])
     }
 
     func detail(id: String) async throws -> Video {

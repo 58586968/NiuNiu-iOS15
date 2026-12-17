@@ -82,6 +82,7 @@ final class DownloadsStore: NSObject, ObservableObject {
     private var foregroundWorkers: [UUID: ForegroundHLSDownload] = [:]
     private var foregroundRuns: [UUID: Task<Void, Never>] = [:]
     private var foregroundProbes: [UUID: ForegroundHLSProbe] = [:]
+    private var pendingDeletions: Set<UUID> = []
     private var lifecycleObserver: NSObjectProtocol?
     private var retryTasks: [UUID: Task<Void, Never>] = [:]
 
@@ -90,22 +91,15 @@ final class DownloadsStore: NSObject, ObservableObject {
     }
 
     private lazy var fileSession: URLSession = {
-        // A fresh background configuration per identifier; do not set
-        // waitsForConnectivity (background sessions ignore it), or reuse .shared.
-        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionPrefix + ".mp4")
-        config.sessionSendsLaunchEvents = true
-        config.isDiscretionary = false
+        // Foreground URLSession: background sessions on sideloaded/TrollStore
+        // builds were failing every task with NSURLErrorDomain -1 (unknown error).
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 6 * 60 * 60
+        config.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: config, delegate: self, delegateQueue: .main)
-    }()
-
-    private lazy var assetSession: AVAssetDownloadURLSession = {
-        // AVAssetDownloadURLSession requires a background configuration; default
-        // or ephemeral configurations raise an Objective-C exception, not Error.
-        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionPrefix + ".hls")
-        config.sessionSendsLaunchEvents = true
-        config.isDiscretionary = false
-        return AVAssetDownloadURLSession(configuration: config, assetDownloadDelegate: self,
-                                         delegateQueue: .main)
     }()
 
     private override init() {
@@ -174,7 +168,8 @@ final class DownloadsStore: NSObject, ObservableObject {
     @discardableResult
     func add(title: String, url: URL, headers: [String: String] = [:],
              origin: OfflineDownloadOrigin? = nil) -> UUID {
-        let isHLS = url.pathExtension.lowercased() == "m3u8"
+        let lower = url.absoluteString.lowercased()
+        let isHLS = url.pathExtension.lowercased() == "m3u8" || lower.contains(".m3u8")
             || (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
                 .contains { $0.value?.lowercased().contains(".m3u8") == true }
         return add(title: title, url: url, headers: headers, format: isHLS ? .hls : .mp4, origin: origin)
@@ -289,7 +284,7 @@ final class DownloadsStore: NSObject, ObservableObject {
         foregroundWorkers[id]?.cancel()
         foregroundRuns[id]?.cancel()
         foregroundProbes.removeValue(forKey: id)?.cancel()
-        if !isLoopback(items[index].sourceURL) { cleanPendingLocation(id) }
+        if foregroundRuns[id] == nil, !isLoopback(items[index].sourceURL) { cleanPendingLocation(id) }
         persist()
     }
 
@@ -298,20 +293,24 @@ final class DownloadsStore: NSObject, ObservableObject {
         cancelRetry(id)
         guard let index = index(id) else { return }
         cancel(id)
-        // A cancelled async transfer must settle before its UUID directory can be deleted.
+        // An async foreground transfer may still be finalizing its package;
+        // cancel it and finish deletion automatically once it settles.
         if foregroundRuns[id] != nil {
-            items[index].errorMessage = "下载正在停止；partial 已保留，请稍后再次删除。"
+            pendingDeletions.insert(id)
+            items[index].errorMessage = "下载正在停止，完成后自动删除。"
+            foregroundRuns[id]?.cancel()
+            foregroundWorkers[id]?.cancel()
             persist()
             return
         }
         releaseProxy(items[index].sourceURL)
         validations.removeValue(forKey: id)
         verifiedItems.remove(id)
+        // Best-effort file cleanup: never block removing the record because a
+        // stale path is outside our ownership check.
         cleanPendingLocation(id)
-        guard pendingLocations[id] == nil, items[index].localRelativePath == nil else {
-            persist()
-            return
-        }
+        pendingLocations.removeValue(forKey: id)
+        pendingDeletions.remove(id)
         items.remove(at: index)
         persist()
     }
@@ -360,7 +359,6 @@ final class DownloadsStore: NSObject, ObservableObject {
         guard [Self.sessionPrefix + ".mp4", Self.sessionPrefix + ".hls"].contains(identifier) else { return false }
         backgroundCompletions[identifier] = completionHandler
         _ = fileSession
-        _ = assetSession
         finishBackgroundEventsIfReady(identifier)
         return true
     }
@@ -449,7 +447,7 @@ final class DownloadsStore: NSObject, ObservableObject {
 
     private func restoreSessions() {
         let group = DispatchGroup()
-        let sessions: [URLSession] = [fileSession, assetSession]
+        let sessions: [URLSession] = [fileSession]
         for session in sessions {
             group.enter()
             session.getAllTasks { [weak self] tasks in
@@ -545,27 +543,20 @@ final class DownloadsStore: NSObject, ObservableObject {
             startForeground(id)
             return
         }
+        if isLoopback(item.sourceURL) || item.format == .hls || item.format == .foregroundHLS {
+            guard foregroundRuns.count < 4 else { return }
+            startForeground(id)
+            return
+        }
         let task: URLSessionTask
         switch item.format {
         case .mp4:
             var request = URLRequest(url: item.sourceURL)
             request.allHTTPHeaderFields = item.headers
             task = fileSession.downloadTask(with: request)
-        case .hls:
-            // AVFoundation's header option is best-effort; signed HLS URLs are preferable.
-            let asset = AVURLAsset(url: item.sourceURL,
-                                   options: ["AVURLAssetHTTPHeaderFieldsKey": item.headers])
-            guard let assetTask = assetSession.makeAssetDownloadTask(asset: asset,
-                assetTitle: item.title, assetArtworkData: nil, options: nil) else {
-                items[index].state = .failed
-                items[index].errorMessage = "系统无法创建 HLS 离线任务；请确认源支持点播离线下载。"
-                persist()
-                return
-            }
-            task = assetTask
-        case .foregroundHLS:
+        case .hls, .foregroundHLS:
             items[index].state = .failed
-            items[index].errorMessage = "前台 HLS 需要重新解析取得有效本地代理地址。"
+            items[index].errorMessage = "HLS 当前离线下载需要前台下载器。"
             persist()
             return
         }
@@ -624,7 +615,7 @@ final class DownloadsStore: NSObject, ObservableObject {
         if let index = itemIndex, isLoopback(items[index].sourceURL),
            let relative = items[index].localRelativePath {
             let expected = rootURL.appendingPathComponent(id.uuidString + ".foreground")
-            let local = expected.appendingPathComponent(items[index].format == .foregroundHLS ? "local.m3u8" : "video.mp4")
+            let local = expected.appendingPathComponent(items[index].format == .mp4 ? "video.mp4" : "local.m3u8")
             if relativePath(local) == relative,
                !FileManager.default.fileExists(atPath: expected.path),
                (try? expected.resourceValues(forKeys: [.isSymbolicLinkKey])) == nil {
@@ -656,7 +647,7 @@ final class DownloadsStore: NSObject, ObservableObject {
     private func validate(_ url: URL, format: OfflineDownloadFormat,
                           probeID: UUID = UUID(),
                           completion: @escaping (String?) -> Void) {
-        if format == .foregroundHLS {
+        if format == .foregroundHLS || (format == .hls && url.lastPathComponent == "local.m3u8") {
             let token = probeID
             Task.detached(priority: .utility) { [weak self] in
                 do {
@@ -741,10 +732,10 @@ final class DownloadsStore: NSObject, ObservableObject {
 
     private func stopForegroundForBackground() {
         for task in retryTasks.values { task.cancel() }
-        for index in items.indices where isLoopback(items[index].sourceURL) && [.queued, .downloading].contains(items[index].state) {
+        for index in items.indices where (isLoopback(items[index].sourceURL) || items[index].format == .hls || items[index].format == .foregroundHLS) && [.queued, .downloading].contains(items[index].state) {
             let id = items[index].id
             items[index].state = .failed
-            items[index].errorMessage = "App 已进入后台，特殊源前台下载已停止并保留 partial；请保持前台、重新解析源后重下。不支持系统后台下载/断点续传。"
+            items[index].errorMessage = "HLS/特殊源仅限前台下载；切后台会停止并保留已下载分片，请保持 App 前台后重新下载。"
             foregroundWorkers[id]?.cancel()
             foregroundRuns[id]?.cancel()
             releaseProxy(items[index].sourceURL)
@@ -758,15 +749,17 @@ final class DownloadsStore: NSObject, ObservableObject {
             stopForegroundForBackground(); return
         }
         let item = items[index]
+        let hlsFormat = item.format != .mp4
         let package = rootURL.appendingPathComponent(id.uuidString + ".foreground", isDirectory: true)
-        let local = package.appendingPathComponent(item.format == .foregroundHLS ? "local.m3u8" : "video.mp4")
-        let worker = ForegroundHLSDownload(origin: item.sourceURL, headers: item.headers) { [weak self] bytes, expected in
+        let local = package.appendingPathComponent(hlsFormat ? "local.m3u8" : "video.mp4")
+        let worker = ForegroundHLSDownload(origin: item.sourceURL, headers: item.headers,
+                                           restrictToOrigin: isLoopback(item.sourceURL)) { [weak self] bytes, expected in
             DispatchQueue.main.async {
                 guard let self = self, let index = self.index(id), self.items[index].state == .downloading else { return }
                 // HLS only publishes a total after finalizing the real local package.
                 // Late delegate callbacks must not erase that final total or inflate it.
-                if item.format == .foregroundHLS, self.items[index].expectedBytes != nil, expected == nil { return }
-                self.items[index].receivedBytes = item.format == .foregroundHLS && expected != nil
+                if hlsFormat, self.items[index].expectedBytes != nil, expected == nil { return }
+                self.items[index].receivedBytes = hlsFormat && expected != nil
                     ? bytes : max(self.items[index].receivedBytes, bytes)
                 self.items[index].expectedBytes = expected
                 if let expected = expected, expected > 0 {
@@ -778,7 +771,7 @@ final class DownloadsStore: NSObject, ObservableObject {
         foregroundWorkers[id] = worker
         items[index].state = .downloading
         items[index].localRelativePath = relativePath(local)
-        items[index].errorMessage = "特殊源仅限前台下载；切后台会停止并保留 partial。HLS 总大小在资源全部完成前未知。"
+        items[index].errorMessage = nil
         persist()
         foregroundRuns[id] = Task { @MainActor [weak self] in
             guard let self = self else { return }
@@ -787,12 +780,14 @@ final class DownloadsStore: NSObject, ObservableObject {
                 self.foregroundWorkers[id] = nil
                 self.releaseProxy(item.sourceURL)
                 self.persist()
-                if UIApplication.shared.applicationState != .background {
+                if self.pendingDeletions.remove(id) != nil {
+                    self.delete(id)
+                } else if UIApplication.shared.applicationState != .background {
                     for queued in self.items.filter({ $0.state == .queued }).map(\.id) { self.start(queued) }
                 }
             }
             do {
-                let saved = try await worker.run(package: package, hls: item.format == .foregroundHLS)
+                let saved = try await worker.run(package: package, hls: hlsFormat)
                 try Task.checkCancellation()
                 let failure: String? = await withCheckedContinuation { continuation in
                     self.validate(saved, format: item.format, probeID: id) { continuation.resume(returning: $0) }
@@ -807,7 +802,7 @@ final class DownloadsStore: NSObject, ObservableObject {
             } catch {
                 guard let index = self.index(id), self.items[index].state == .downloading else { return }
                 self.items[index].state = .failed
-                self.items[index].errorMessage = "前台下载失败（partial 已保留）：\(error.localizedDescription)；需要前台重新解析后重下。"
+                self.items[index].errorMessage = "\(item.format == .foregroundHLS ? "前台" : "HLS ")下载失败（partial 已保留）：\(error.localizedDescription)；请保持 App 前台后重新下载。"
             }
         }
     }
@@ -1005,21 +1000,19 @@ extension DownloadsStore: @preconcurrency URLSessionDownloadDelegate, @preconcur
                             Text(item.state.label)
                             Spacer()
                             Text(item.format.rawValue.uppercased())
-                            if item.state == .completed || (item.state == .downloading && (item.format != .foregroundHLS || item.expectedBytes != nil)) {
+                            if item.state == .completed || (item.state == .downloading && (item.format == .mp4 || item.expectedBytes != nil)) {
                                 Text("\(Int(item.displayProgress * 100))%")
                             }
                         }.font(.caption).foregroundColor(.secondary)
                         if item.state == .downloading {
-                            if (item.format == .mp4 || item.format == .foregroundHLS) && item.expectedBytes == nil {
+                            if item.expectedBytes == nil {
                                 ProgressView()
                             } else {
                                 ProgressView(value: item.displayProgress)
                             }
-                            if item.format == .mp4 || item.format == .foregroundHLS {
-                                Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)
-                                     + (item.format == .foregroundHLS && item.expectedBytes == nil ? " · 总大小未知" : ""))
-                                    .font(.caption).foregroundColor(.secondary)
-                            }
+                            Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)
+                                 + (item.format != .mp4 && item.expectedBytes == nil ? " · 总大小未知" : ""))
+                                .font(.caption).foregroundColor(.secondary)
                         }
                         if let error = item.errorMessage {
                             Text(error).font(.footnote).foregroundColor(.red).textSelection(.enabled)
