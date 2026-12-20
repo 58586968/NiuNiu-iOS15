@@ -135,11 +135,11 @@ final class ProfileLibraryListController: UIViewController, UITableViewDataSourc
         film.translatesAutoresizingMaskIntoConstraints = false
         let emptyTitle = UILabel()
         emptyTitle.text = kind == .history ? "还没有观看记录" : "还没有收藏"
-        emptyTitle.font = .headline
+        emptyTitle.font = UIFont.systemFont(ofSize: 17, weight: .semibold)
         emptyTitle.textAlignment = .center
         let emptyDetail = UILabel()
         emptyDetail.text = kind == .history ? "播放影片后可在这里继续观看" : "在影片详情页点击收藏即可保存在这里"
-        emptyDetail.font = .footnote
+        emptyDetail.font = UIFont.systemFont(ofSize: 13)
         emptyDetail.textColor = .secondaryLabel
         emptyDetail.textAlignment = .center
         let emptyStack = UIStackView(arrangedSubviews: [film, emptyTitle, emptyDetail])
