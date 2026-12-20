@@ -282,15 +282,18 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
                 pendingRange = nil; segmentCount += 1; continue
             }
             guard !line.contains("URI="), !line.contains("{$"),
-                  !["#EXT-X-CONTENT-STEERING", "#EXT-X-DEFINE", "#EXT-X-GAP", "#EXT-X-PART", "#EXT-X-PRELOAD-HINT", "#EXT-X-SESSION-KEY"].contains(where: { line.hasPrefix($0) }) else {
-                throw Failure("playlist 含不支持的内容引导/低延迟/远程引用标签，未伪造完整离线包。")
+                  !["#EXT-X-CONTENT-STEERING", "#EXT-X-DEFINE", "#EXT-X-GAP", "#EXT-X-PART", "#EXT-X-PRELOAD-HINT",
+                    "#EXT-X-SESSION-KEY", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-RENDITION-REPORT"].contains(where: { line.hasPrefix($0) }) else {
+                throw Failure("playlist 含不支持的远程引用/低延迟标签：\(line.prefix(40))")
             }
-            let allowed = ["#EXTM3U", "#EXTINF:", "#EXT-X-VERSION:", "#EXT-X-TARGETDURATION:",
-                           "#EXT-X-MEDIA-SEQUENCE:", "#EXT-X-DISCONTINUITY-SEQUENCE:",
-                           "#EXT-X-DISCONTINUITY", "#EXT-X-ENDLIST", "#EXT-X-PLAYLIST-TYPE:",
-                           "#EXT-X-PROGRAM-DATE-TIME:", "#EXT-X-INDEPENDENT-SEGMENTS"]
-            if line.hasPrefix("#EXT"), !allowed.contains(where: { line.hasPrefix($0) }) {
-                throw Failure("不支持的 HLS 扩展标签；为防丢失离线语义，已拒绝该源。")
+            // Informational tags without remote references (#EXT-X-ALLOW-CACHE,
+            // #EXT-X-START, CUE/AD markers, DATERANGE metadata, ...) are safe to
+            // keep verbatim; the player ignores them during offline playback.
+            if line.hasPrefix("#EXT-X-") {
+                let rejected = ["#EXT-X-STREAM-INF", "#EXT-X-MEDIA:", "#EXT-X-SESSION-DATA", "#EXT-X-SKIP"]
+                if rejected.contains(where: { line.hasPrefix($0) }) {
+                    throw Failure("不支持的 HLS 扩展标签：\(line.prefix(40))")
+                }
             }
             rewritten.append(line)
         }

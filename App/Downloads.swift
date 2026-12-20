@@ -255,6 +255,11 @@ final class DownloadsStore: NSObject, ObservableObject {
                             ?? self.storageError ?? "重新解析成功但下载入队失败。")
                     }
                     transferred = true
+                    // Replace the failed record and discard its partial files
+                    // now that a fresh re-resolved task has been enqueued.
+                    self.cleanPendingLocation(id)
+                    if let oldIndex = self.index(id) { self.items.remove(at: oldIndex) }
+                    self.persist()
                 } else {
                     throw ForegroundHLSDownload.Failure("旧下载缺少影片/源/集元数据，不能确认签名地址仍有效；请从视频详情重新下载。")
                 }
@@ -312,6 +317,7 @@ final class DownloadsStore: NSObject, ObservableObject {
         pendingLocations.removeValue(forKey: id)
         pendingDeletions.remove(id)
         items.remove(at: index)
+        if storageError?.hasPrefix("清理未完成文件失败") == true { storageError = nil }
         persist()
     }
 
@@ -980,7 +986,6 @@ extension DownloadsStore: @preconcurrency URLSessionDownloadDelegate, @preconcur
 @MainActor struct DownloadsView: View {
     @ObservedObject private var store = DownloadsStore.shared
     @State private var selection: OfflinePlaybackSelection?
-    @State private var pendingDeletion: UUID?
     @State private var playbackError: String?
 
     var body: some View {
@@ -1037,7 +1042,7 @@ extension DownloadsStore: @preconcurrency URLSessionDownloadDelegate, @preconcur
                                 }
                             }
                             Spacer()
-                            Button("删除", role: .destructive) { pendingDeletion = item.id }
+                            Button("删除", role: .destructive) { store.delete(item.id) }
                         }.buttonStyle(.borderless)
                     }.padding(.vertical, 6)
                 }
@@ -1045,18 +1050,6 @@ extension DownloadsStore: @preconcurrency URLSessionDownloadDelegate, @preconcur
             .navigationTitle("离线下载")
             .sheet(item: $selection) { selected in
                 OfflinePlayerView(title: selected.title, url: selected.url)
-            }
-            .alert("删除离线下载？", isPresented: Binding(
-                get: { pendingDeletion != nil },
-                set: { if !$0 { pendingDeletion = nil } }
-            )) {
-                Button("删除", role: .destructive) {
-                    if let id = pendingDeletion { store.delete(id) }
-                    pendingDeletion = nil
-                }
-                Button("取消", role: .cancel) { pendingDeletion = nil }
-            } message: {
-                Text("将取消任务并删除本地视频文件。")
             }
             .alert("无法播放", isPresented: Binding(
                 get: { playbackError != nil }, set: { if !$0 { playbackError = nil } }
