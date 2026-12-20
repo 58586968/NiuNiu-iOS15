@@ -989,20 +989,12 @@ struct HomeView: View {
     @EnvironmentObject private var catalog: BrowseCatalog
     @EnvironmentObject private var library: LibraryStore
     @State private var selection = "recommended"
-    @State private var dismissedResume: String?
     @ObservedObject private var account = AccountStore.shared
     @State private var visited = ["recommended"]
     @State private var visible = false
     private var pageContext: String { BrowsePageCache.contextKey(catalog) }
     private var selectedPage: String {
         catalog.categories.contains(where: { $0.id == selection }) ? selection : "recommended"
-    }
-
-    private var resumeVideo: SavedVideo? {
-        guard let video = library.history.first, !video.id.isEmpty,
-              video.position.isFinite, video.position > 0 else { return nil }
-        let key = video.id + "|" + String(video.updated.timeIntervalSince1970)
-        return dismissedResume == key ? nil : video
     }
 
     var body: some View {
@@ -1045,35 +1037,6 @@ struct HomeView: View {
             }.modifier(FloatingBrowseHeader())
         }
         .navigationTitle("牛牛视频").navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let video = resumeVideo {
-                HStack(spacing: 10) {
-                    NavigationLink(destination: DetailView(videoID: video.id)) {
-                        HStack(spacing: 12) {
-                            Image(systemName: "play.fill").font(.headline).foregroundStyle(.black)
-                                .frame(width: 42, height: 42).background(BrowseTheme.green, in: Circle())
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("继续观看 · \(video.title)").font(.subheadline.bold()).lineLimit(1)
-                                Text([video.episode, "已观看 \(Int(min(video.position, 86_400_000)) / 60) 分钟"].filter { !$0.isEmpty }.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                        }.foregroundStyle(.primary)
-                    }.buttonStyle(BrowsePressStyle())
-                    Button {
-                        dismissedResume = video.id + "|" + String(video.updated.timeIntervalSince1970)
-                    } label: {
-                        Image(systemName: "xmark").font(.caption.bold()).foregroundStyle(.secondary)
-                            .frame(width: 44, height: 44)
-                    }.buttonStyle(BrowsePressStyle()).accessibilityLabel("关闭继续观看提示，不删除观看历史")
-                }.frame(height: 42).padding(12).background(BrowseTheme.surface, in: RoundedRectangle(cornerRadius: 20))
-                    .overlay { RoundedRectangle(cornerRadius: 20).stroke(BrowseTheme.accent.opacity(0.18), lineWidth: 1).allowsHitTesting(false) }
-                    .padding(.horizontal).padding(.vertical, 8).background(BrowseTheme.background.opacity(0.96))
-            } else {
-                // Keep the retained scroll viewport unchanged when history or
-                // dismissal changes while navigating to and from a detail page.
-                Color.clear.frame(height: 82).accessibilityHidden(true)
-            }
-        }
         .modifier(SearchMorphHost())
         .onAppear { visible = true; retainBrowseKey(selectedPage, in: &visited) }
         .onDisappear { visible = false }
@@ -2047,15 +2010,21 @@ private struct ProfileFavoritesView: View {
 
 @MainActor
 private struct ProfileHistoryView: View {
+    @State private var showCloud = false
     var body: some View {
         SavedLibraryView(kind: .history)
             .navigationTitle("播放历史").navigationBarTitleDisplayMode(.inline)
             .navigationBarHidden(false)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    NavigationLink(destination: AccountLibraryView().navigationBarHidden(false)) {
-                        Text("云历史")
-                    }
+                    Button("云历史") { showCloud = true }
+                }
+            }
+            .sheet(isPresented: $showCloud) {
+                NavigationStack {
+                    AccountLibraryView()
+                        .navigationBarHidden(false)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showCloud = false } } }
                 }
             }
     }
