@@ -2009,28 +2009,6 @@ private struct ProfileFavoritesView: View {
 }
 
 @MainActor
-private struct ProfileHistoryView: View {
-    @State private var showCloud = false
-    var body: some View {
-        SavedLibraryView(kind: .history)
-            .navigationTitle("播放历史").navigationBarTitleDisplayMode(.inline)
-            .navigationBarHidden(false)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("云历史") { showCloud = true }
-                }
-            }
-            .sheet(isPresented: $showCloud) {
-                NavigationStack {
-                    AccountLibraryView()
-                        .navigationBarHidden(false)
-                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showCloud = false } } }
-                }
-            }
-    }
-}
-
-@MainActor
 struct SavedLibraryView: View {
     enum Kind { case favorites, history }
     let kind: Kind
@@ -2040,46 +2018,85 @@ struct SavedLibraryView: View {
     private var title: String { kind == .favorites ? "游客收藏" : "观看历史" }
 
     var body: some View {
-        List {
-            if items.isEmpty {
-                BrowseMessage(title: kind == .favorites ? "还没有收藏" : "还没有观看记录",
-                              detail: kind == .favorites ? "在影片详情页点击收藏即可保存在这里" : "播放影片后可在这里继续观看")
-                    .listRowSeparator(.hidden)
-            }
-            ForEach(items) { video in
-                NavigationLink(destination: DetailView(videoID: video.id)) {
-                    HStack(spacing: 14) {
-                        PosterView(url: video.poster).frame(width: 66)
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text(video.title).font(.headline).lineLimit(2)
-                            if kind == .history {
-                                if !video.episode.isEmpty { Text(video.episode).font(.caption).foregroundStyle(.secondary) }
-                                if video.position.isFinite && video.position > 0 {
-                                    Text("已观看 \(Int(min(video.position, 86_400_000)) / 60) 分钟")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Text(video.updated, style: .date).font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                    }.padding(.vertical, 4)
-                }
-                .swipeActions {
-                    Button(role: .destructive) {
-                        if kind == .favorites { library.toggleFavorite(video) }
-                        else { library.removeHistory(video.id) }
-                    } label: { Label(kind == .favorites ? "取消收藏" : "删除", systemImage: "trash") }
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                if items.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "film").font(.largeTitle).foregroundStyle(.secondary)
+                        Text(kind == .favorites ? "还没有收藏" : "还没有观看记录").font(.headline)
+                        Text(kind == .favorites ? "在影片详情页点击收藏即可保存在这里" : "播放影片后可在这里继续观看")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 90)
+                } else {
+                    ForEach(items) { video in
+                        SavedLibraryRow(kind: kind, video: video)
+                    }
                 }
             }
         }
-        .listStyle(.plain)
-        .background(BrowseTheme.background).navigationTitle(title)
+        .background(BrowseTheme.background)
+        .navigationTitle(title)
         .toolbar {
             if kind == .history && !items.isEmpty {
                 ToolbarItem(placement: .navigationBarTrailing) { Button("清空") { confirmClear = true } }
             }
         }
-        .confirmationDialog("清空所有观看历史？", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("清空观看历史", role: .destructive) { library.clearHistory() }
+        .alert("清空所有观看历史？", isPresented: $confirmClear) {
+            Button("取消", role: .cancel) { }
+            Button("清空", role: .destructive) { library.clearHistory() }
+        }
+    }
+}
+
+@MainActor
+private struct SavedLibraryRow: View {
+    let kind: SavedLibraryView.Kind
+    let video: SavedVideo
+    @EnvironmentObject private var library: LibraryStore
+
+    var body: some View {
+        HStack(spacing: 10) {
+            NavigationLink(destination: DetailView(videoID: video.id)) {
+                HStack(spacing: 12) {
+                    PosterThumbnail(url: video.poster)
+                        .frame(width: 54, height: 72)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(video.title).font(.system(size: 16, weight: .semibold)).lineLimit(2)
+                        if kind == .history {
+                            if !video.episode.isEmpty {
+                                Text(video.episode).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            if video.position.isFinite && video.position > 0 {
+                                Text("已观看 \(Int(min(video.position, 86_400_000)) / 60) 分钟")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button {
+                if kind == .favorites { library.toggleFavorite(video) }
+                else { library.removeHistory(video.id) }
+            } label: {
+                Image(systemName: kind == .favorites ? "heart.slash" : "trash")
+                    .font(.system(size: 15)).foregroundStyle(.secondary)
+                    .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 9)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 0.5).padding(.leading, 81)
         }
     }
 }
