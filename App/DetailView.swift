@@ -293,12 +293,19 @@ import UIKit
         }
     }
     private func people(_ title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let names = value.components(separatedBy: CharacterSet(charactersIn: ",，/、;；|")).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack {
-                    ForEach(value.components(separatedBy: CharacterSet(charactersIn: ",，/、")).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }, id: \.self) { name in
-                        NavigationLink(name) { DetailPeopleSearch(query: name).navigationBarHidden(false) }.buttonStyle(.bordered)
+            if names.isEmpty {
+                Text("暂无\(title)信息").font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8, alignment: .leading)], alignment: .leading, spacing: 8) {
+                    ForEach(Array(names.enumerated()), id: \.offset) { _, name in
+                        NavigationLink(destination: DetailPeopleSearch(query: name).navigationBarHidden(false)) {
+                            Text(name).font(.subheadline).foregroundColor(.accentColor)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }.buttonStyle(.plain)
                     }
                 }
             }

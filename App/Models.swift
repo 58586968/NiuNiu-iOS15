@@ -6,6 +6,26 @@ extension Dictionary where Key == String, Value == Any {
         if let n = self[key] as? NSNumber { return n.stringValue }
         return ""
     }
+    func castText(_ keys: [String]) -> String {
+        for key in keys {
+            guard let value = self[key] else { continue }
+            let joined: String
+            if let s = value as? String { joined = s }
+            else if let n = value as? NSNumber { joined = n.stringValue }
+            else if let list = value as? [String] { joined = list.joined(separator: ",") }
+            else if let list = value as? [Any] {
+                joined = list.compactMap { ($0 as? String) ?? ($0 as? NSNumber)?.stringValue }.joined(separator: ",")
+            } else { continue }
+            let cleaned = joined
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "&nbsp;", with: " ")
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .replacingOccurrences(of: "[\"\\[\\]{}]", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return ""
+    }
 }
 
 struct Episode: Identifiable, Hashable {
@@ -47,8 +67,8 @@ struct Video: Identifiable, Hashable {
         year = data.text("vod_year")
         area = data.text("vod_area")
         category = data.text("vod_class")
-        actor = data.text("vod_actor")
-        director = data.text("vod_director")
+        actor = data.castText(["vod_actor", "vod_actors", "vod_star", "vod_starring", "vod_cast", "actor", "actors"])
+        director = data.castText(["vod_director", "vod_directors", "director", "directors"])
         let content = data.text("vod_content")
         introduction = (content.isEmpty ? data.text("vod_blurb") : content)
             .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
