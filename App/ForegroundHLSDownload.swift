@@ -4,7 +4,7 @@ import UIKit
 import IJKMediaFramework
 
 /// Deliberately ephemeral: a local proxy cannot be handed to an iOS background daemon.
-final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate, @unchecked Sendable {
     struct Failure: LocalizedError {
         let message: String
         var errorDescription: String? { message }
@@ -26,6 +26,8 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
     private var counts: [Int: (Int64, Int64)] = [:]
     private var reportsTotal = false
     private var transferSession: URLSession?
+    private var sizeSession: URLSession?
+    private var sizeContinuations: [Int: CheckedContinuation<Int64?, Never>] = [:]
     private var cancelled = false
 
     /// Swift lazy initialization is not thread safe: the three fetch tasks and cancel
@@ -51,12 +53,35 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
         self.origin = origin; self.headers = headers
         self.restrictToOrigin = restrictToOrigin; self.progress = progress
     }
+    private func sessionForSizing() -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if let session = sizeSession { return session }
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        sizeSession = session
+        return session
+    }
+    private func isSizeSession(_ session: URLSession) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return sizeSession === session
+    }
     func cancel() {
         lock.lock()
         cancelled = true
         let session = transferSession
+        let sizing = sizeSession
+        let pending = sizeContinuations
+        sizeContinuations.removeAll()
         lock.unlock()
         session?.invalidateAndCancel()
+        sizing?.invalidateAndCancel()
+        for continuation in pending.values { continuation.resume(returning: nil) }
     }
 
     private static func saturatedSum(_ values: [Int64]) -> Int64 {
@@ -95,14 +120,100 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
                     didFinishDownloadingTo location: URL) { /* async download owns the temporary file */ }
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        // HLS progress is reported per completed resource with a known total;
+        // do not let per-task callbacks overwrite that with transient nil totals.
+        guard reportsTotal else { return }
         lock.lock()
         guard !cancelled else { lock.unlock(); return }
         counts[downloadTask.taskIdentifier] = (max(0, totalBytesWritten), totalBytesExpectedToWrite)
         let bytes = Self.saturatedSum(counts.values.map { $0.0 })
-        let expected = reportsTotal && counts.values.allSatisfy { $0.1 > 0 }
+        let expected = counts.values.allSatisfy { $0.1 > 0 }
             ? Self.saturatedSum(counts.values.map { $0.1 }) : nil
         lock.unlock()
         progress(bytes, expected)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard isSizeSession(session) else { completionHandler(.allow); return }
+        let size = Self.contentSize(from: response)
+        lock.lock()
+        let continuation = sizeContinuations.removeValue(forKey: dataTask.taskIdentifier)
+        lock.unlock()
+        completionHandler(.cancel)
+        continuation?.resume(returning: size)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard isSizeSession(session) else { return }
+        lock.lock()
+        let continuation = sizeContinuations.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        continuation?.resume(returning: nil)
+    }
+    private static func contentSize(from response: URLResponse) -> Int64? {
+        guard let http = response as? HTTPURLResponse, [200, 206].contains(http.statusCode),
+              let mime = http.mimeType?.lowercased(),
+              !mime.contains("html"), !mime.contains("json"), !mime.contains("dash") else { return nil }
+        if http.statusCode == 206 {
+            guard let range = http.value(forHTTPHeaderField: "Content-Range"),
+                  let slash = range.lastIndex(of: "/") else { return nil }
+            let total = range[range.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+            return Int64(total).flatMap { $0 > 0 ? $0 : nil }
+        }
+        if let header = http.value(forHTTPHeaderField: "Content-Length"),
+           let value = Int64(header), value > 0 { return value }
+        return response.expectedContentLength > 0 ? response.expectedContentLength : nil
+    }
+    private func sendSizeProbe(_ request: URLRequest) async -> Int64? {
+        if Task.isCancelled { return nil }
+        let session = sessionForSizing()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Int64?, Never>) in
+            let task = session.dataTask(with: request)
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                continuation.resume(returning: nil)
+                return
+            }
+            sizeContinuations[task.taskIdentifier] = continuation
+            lock.unlock()
+            task.resume()
+        }
+    }
+    private func probeSize(of resource: Resource) async -> Int64? {
+        if let range = resource.range { return range.upperBound - range.lowerBound }
+        if resource.key { return 16 }
+        do {
+            // Range GET first: only headers/1 byte are needed, and the local
+            // special-source proxy forwards Range upstream efficiently.
+            var ranged = try request(resource.url, range: 0..<1)
+            ranged.httpMethod = "GET"
+            if let size = await sendSizeProbe(ranged), size > 0 { return size }
+            // Through the loopback proxy a HEAD triggers a full upstream body
+            // fetch; skip it there rather than paying double bandwidth.
+            if restrictToOrigin || Task.isCancelled { return nil }
+            var head = try request(resource.url)
+            head.httpMethod = "HEAD"
+            if let size = await sendSizeProbe(head), size > 0 { return size }
+        } catch { return nil }
+        return nil
+    }
+    private func discoverSizes(_ resources: [Resource]) async -> [Int64?] {
+        var sizes = [Int64?](repeating: nil, count: resources.count)
+        guard !resources.isEmpty else { return sizes }
+        let workers = min(6, resources.count)
+        await withTaskGroup(of: (Int, Int64?).self) { group in
+            var next = 0
+            func enqueue(_ index: Int) {
+                group.addTask { (index, await self.probeSize(of: resources[index])) }
+            }
+            while next < workers { enqueue(next); next += 1 }
+            while let (index, size) = await group.next() {
+                sizes[index] = size
+                if Task.isCancelled { group.cancelAll(); return }
+                if next < resources.count { enqueue(next); next += 1 }
+            }
+        }
+        return sizes
     }
     private func request(_ url: URL, range: Range<Int64>? = nil) throws -> URLRequest {
         let sameOrigin = isSameOrigin(url)
@@ -208,12 +319,16 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
     func run(package: URL, hls: Bool) async throws -> URL {
         defer { cancel() }
         lock.lock(); reportsTotal = !hls; lock.unlock()
-        // No reuse/overwrite: partial packages belong to one UUID task only.
-        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: false)
+        let fm = FileManager.default
+        // Reuse a previous partial package for the same task UUID so retries
+        // continue from completed segments instead of starting over.
+        try fm.createDirectory(at: package, withIntermediateDirectories: true)
+        guard Self.safePackage(package) else { throw Failure("离线包路径/文件类型不安全（禁止 symlink）。") }
         guard hls else {
             let temp = try await fetch(origin)
             let destination = package.appendingPathComponent("video.mp4")
-            try FileManager.default.moveItem(at: temp, to: destination)
+            if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+            try fm.moveItem(at: temp, to: destination)
             return destination
         }
         var base = origin
@@ -298,7 +413,39 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
             rewritten.append(line)
         }
         guard segmentCount > 0, pendingRange == nil else { throw Failure("playlist 没有完整媒体分片。") }
+        let validNames = Set(resources.map(\.name))
+        // Remove files left over from an older/different playlist shape.
+        if let children = try? fm.contentsOfDirectory(at: package, includingPropertiesForKeys: nil) {
+            for child in children {
+                let name = child.lastPathComponent
+                if name == "receipt.json" || name == "local.m3u8" || validNames.contains(name) { continue }
+                try? fm.removeItem(at: child)
+            }
+        }
         var entries: [Entry] = []
+        var jobs: [(Resource)] = []
+        // Reuse already-finished resources from the prior attempt; only files
+        // with a validated shape are accepted, otherwise re-download them.
+        for resource in resources {
+            let destination = package.appendingPathComponent(resource.name)
+            if let existing = try? Self.entry(destination, name: resource.name), existing.bytes > 0,
+               (!resource.key || existing.bytes == 16),
+               (resource.range == nil || existing.bytes == resource.range!.upperBound - resource.range!.lowerBound) {
+                entries.append(existing)
+            } else {
+                if fm.fileExists(atPath: destination.path) { try? fm.removeItem(at: destination) }
+                jobs.append(resource)
+            }
+        }
+        var downloaded = Self.saturatedSum(entries.map(\.bytes))
+        progress(downloaded, nil)
+        // Lightweight HEAD / single-byte Range probe so the UI can show a real
+        // total size and percentage instead of an indeterminate spinner.
+        let sizes = await discoverSizes(resources)
+        try Task.checkCancellation()
+        let knownTotal: Int64? = sizes.allSatisfy({ $0 != nil })
+            ? Self.saturatedSum(sizes.compactMap { $0 }) : nil
+        progress(downloaded, knownTotal)
         // Bounded three-resource pipeline; no unbounded task allocation or media in RAM.
         try await withThrowingTaskGroup(of: Entry.self) { group in
             var next = 0
@@ -309,17 +456,21 @@ final class ForegroundHLSDownload: NSObject, URLSessionDownloadDelegate, @unchec
                     let entry = try Self.entry(temp, name: resource.name)
                     if resource.key && entry.bytes != 16 { throw Failure("AES-128 key 必须是 16 字节。") }
                     try Task.checkCancellation()
-                    try FileManager.default.moveItem(at: temp, to: package.appendingPathComponent(resource.name))
+                    let destination = package.appendingPathComponent(resource.name)
+                    if FileManager.default.fileExists(atPath: destination.path) {
+                        try FileManager.default.removeItem(at: destination)
+                    }
+                    try FileManager.default.moveItem(at: temp, to: destination)
                     return entry
                 }
             }
-            while next < min(3, resources.count) { enqueue(resources[next]); next += 1 }
+            while next < min(3, jobs.count) { enqueue(jobs[next]); next += 1 }
             while true {
                 guard let entry = try await group.next() else { break }
                 entries.append(entry)
-                // Until all resources are known/completed the true total size is unknown.
-                progress(try Self.checkedBytes(entries), nil)
-                if next < resources.count { enqueue(resources[next]); next += 1 }
+                downloaded = Self.saturatedSum([downloaded, entry.bytes])
+                progress(downloaded, knownTotal)
+                if next < jobs.count { enqueue(jobs[next]); next += 1 }
             }
         }
         try Task.checkCancellation()

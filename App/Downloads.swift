@@ -243,23 +243,34 @@ final class DownloadsStore: NSObject, ObservableObject {
                     var transferred = false
                     defer { if !transferred { SpecialSourceResolver.shared.releaseDownload(url: result.url) } }
                     try Task.checkCancellation()
-                    guard !self.isLoopback(result.url) || UIApplication.shared.applicationState != .background,
-                          let current = self.index(id), [.failed, .cancelled].contains(self.items[current].state) else {
+                    let currentIndex = self.index(id)
+                    guard let current = currentIndex, [.failed, .cancelled].contains(self.items[current].state) else {
                         throw ForegroundHLSDownload.Failure("重试已停止或原记录已删除，未加入新任务。")
                     }
-                    let addedID = self.add(title: old.title, url: result.url, headers: result.headers,
-                                          format: old.format == .foregroundHLS ? .hls : old.format, origin: origin)
-                    guard let added = self.items.first(where: { $0.id == addedID }),
-                          [.queued, .downloading, .completed].contains(added.state) else {
-                        throw ForegroundHLSDownload.Failure(self.items.first(where: { $0.id == addedID })?.errorMessage
+                    // Re-resolve fresh credentials but keep the same task UUID and
+                    // partial package so finished segments are reused (resume).
+                    var updated = OfflineDownload(id: old.id, title: old.title, sourceURL: result.url,
+                                                  headers: result.headers, format: old.format, createdAt: old.createdAt)
+                    updated.localRelativePath = old.localRelativePath
+                    updated.sourceVideoID = origin.videoID
+                    updated.sourcePlayerID = origin.playerID
+                    updated.sourceEpisodeIndex = origin.episodeIndex
+                    updated.sourceEpisodeURL = origin.episodeURL
+                    updated.state = .queued
+                    updated.progress = 0
+                    updated.receivedBytes = 0
+                    updated.expectedBytes = nil
+                    updated.errorMessage = nil
+                    if old.sourceURL != result.url { self.releaseProxy(old.sourceURL) }
+                    self.items[current] = updated
+                    self.persist()
+                    self.start(id)
+                    guard let startedIndex = self.index(id),
+                          [.queued, .downloading, .completed].contains(self.items[startedIndex].state) else {
+                        throw ForegroundHLSDownload.Failure(self.items.first(where: { $0.id == id })?.errorMessage
                             ?? self.storageError ?? "重新解析成功但下载入队失败。")
                     }
                     transferred = true
-                    // Replace the failed record and discard its partial files
-                    // now that a fresh re-resolved task has been enqueued.
-                    self.cleanPendingLocation(id)
-                    if let oldIndex = self.index(id) { self.items.remove(at: oldIndex) }
-                    self.persist()
                 } else {
                     throw ForegroundHLSDownload.Failure("旧下载缺少影片/源/集元数据，不能确认签名地址仍有效；请从视频详情重新下载。")
                 }
@@ -289,7 +300,11 @@ final class DownloadsStore: NSObject, ObservableObject {
         foregroundWorkers[id]?.cancel()
         foregroundRuns[id]?.cancel()
         foregroundProbes.removeValue(forKey: id)?.cancel()
-        if foregroundRuns[id] == nil, !isLoopback(items[index].sourceURL) { cleanPendingLocation(id) }
+        // Keep partial foreground packages (HLS/mp4 under .foreground) so the
+        // "重新下载" button can resume instead of restarting from zero.
+        if foregroundRuns[id] == nil, items[index].format == .mp4, !isLoopback(items[index].sourceURL) {
+            cleanPendingLocation(id)
+        }
         persist()
     }
 
@@ -496,9 +511,18 @@ final class DownloadsStore: NSObject, ObservableObject {
             let checks = DispatchGroup()
             for index in self.items.indices {
                 let item = self.items[index]
-                if self.isLoopback(item.sourceURL), [.queued, .downloading].contains(item.state) {
-                    self.items[index].state = .failed
-                    self.items[index].errorMessage = "前台下载被中断，partial 已保留。必须保持 App 前台并重新解析特殊源后重新下载；不支持后台续传。"
+                let isForegroundFormat = self.isLoopback(item.sourceURL) || item.format != .mp4
+                if isForegroundFormat, [.queued, .downloading].contains(item.state) {
+                    if item.state == .downloading, let url = self.resolvedLocation(item),
+                       FileManager.default.fileExists(atPath: url.path) {
+                        checks.enter()
+                        self.recoverPersistedFile(item.id, url: url) { checks.leave() }
+                    } else {
+                        // Keep partial .foreground packages untouched so tapping
+                        // “重新下载” resumes from completed segments.
+                        self.items[index].state = .failed
+                        self.items[index].errorMessage = "下载被中断，已下载分片已保留；点击“重新下载”可继续续传。"
+                    }
                     self.releaseProxy(item.sourceURL)
                     continue
                 }
@@ -741,7 +765,7 @@ final class DownloadsStore: NSObject, ObservableObject {
         for index in items.indices where (isLoopback(items[index].sourceURL) || items[index].format == .hls || items[index].format == .foregroundHLS) && [.queued, .downloading].contains(items[index].state) {
             let id = items[index].id
             items[index].state = .failed
-            items[index].errorMessage = "HLS/特殊源仅限前台下载；切后台会停止并保留已下载分片，请保持 App 前台后重新下载。"
+            items[index].errorMessage = "HLS/特殊源仅限前台下载；切后台会停止并保留已下载分片，回到 App 点击“重新下载”可继续续传。"
             foregroundWorkers[id]?.cancel()
             foregroundRuns[id]?.cancel()
             releaseProxy(items[index].sourceURL)
@@ -808,7 +832,7 @@ final class DownloadsStore: NSObject, ObservableObject {
             } catch {
                 guard let index = self.index(id), self.items[index].state == .downloading else { return }
                 self.items[index].state = .failed
-                self.items[index].errorMessage = "\(item.format == .foregroundHLS ? "前台" : "HLS ")下载失败（partial 已保留）：\(error.localizedDescription)；请保持 App 前台后重新下载。"
+                self.items[index].errorMessage = "\(item.format == .foregroundHLS ? "前台" : "HLS ")下载失败：\(error.localizedDescription)；已下载分片已保留，点击“重新下载”可继续续传。"
             }
         }
     }
@@ -1005,18 +1029,24 @@ extension DownloadsStore: @preconcurrency URLSessionDownloadDelegate, @preconcur
                             Text(item.state.label)
                             Spacer()
                             Text(item.format.rawValue.uppercased())
-                            if item.state == .completed || (item.state == .downloading && (item.format == .mp4 || item.expectedBytes != nil)) {
+                            if item.state == .completed || (item.state == .downloading && item.expectedBytes != nil) {
                                 Text("\(Int(item.displayProgress * 100))%")
                             }
                         }.font(.caption).foregroundColor(.secondary)
                         if item.state == .downloading {
-                            if item.expectedBytes == nil {
-                                ProgressView()
-                            } else {
+                            if let expected = item.expectedBytes, expected > 0 {
                                 ProgressView(value: item.displayProgress)
+                                Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)
+                                     + " / " + ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))
+                                    .font(.caption).foregroundColor(.secondary)
+                            } else {
+                                ProgressView()
+                                Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)
+                                     + (item.format != .mp4 ? " · 正在获取总大小…" : ""))
+                                    .font(.caption).foregroundColor(.secondary)
                             }
-                            Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)
-                                 + (item.format != .mp4 && item.expectedBytes == nil ? " · 总大小未知" : ""))
+                        } else if item.state == .completed, let expected = item.expectedBytes, expected > 0 {
+                            Text("总大小 " + ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))
                                 .font(.caption).foregroundColor(.secondary)
                         }
                         if let error = item.errorMessage {
