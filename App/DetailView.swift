@@ -485,7 +485,7 @@ import UIKit
                     if !downloads.items.contains(where: { $0.title == title && [.queued, .downloading, .completed].contains($0.state) }) {
                         let origin = OfflineDownloadOrigin(videoID: video.id, playerID: source.id,
                                                            episodeIndex: index, episodeURL: item.url)
-                        let id = downloads.add(title: title, url: result.url, headers: result.headers, origin: origin)
+                        let id = downloads.add(title: title, url: result.url, headers: result.headers, origin: origin, poster: video.poster)
                         guard let added = downloads.items.first(where: { $0.id == id }) else {
                             throw NSError(domain: "OfflineDownloads", code: 1, userInfo: [NSLocalizedDescriptionKey: downloads.storageError ?? "下载入队失败，未创建任务"])
                         }

@@ -41,6 +41,7 @@ struct OfflineDownload: Identifiable, Codable {
     var sourcePlayerID: String?
     var sourceEpisodeIndex: Int?
     var sourceEpisodeURL: String?
+    var poster: String?
 
     /// Persisted or framework-provided numbers must never trap a SwiftUI Int conversion.
     var displayProgress: Double { progress.isFinite ? min(1, max(0, progress)) : 0 }
@@ -84,6 +85,9 @@ final class DownloadsStore: NSObject, ObservableObject {
     private var foregroundProbes: [UUID: ForegroundHLSProbe] = [:]
     private var pendingDeletions: Set<UUID> = []
     private var lifecycleObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var autoResumeIDs: Set<UUID> = []
     private var retryTasks: [UUID: Task<Void, Never>] = [:]
 
     private static var sessionPrefix: String {
@@ -112,7 +116,11 @@ final class DownloadsStore: NSObject, ObservableObject {
         super.init()
         lifecycleObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.stopForegroundForBackground() }
+                Task { @MainActor in self?.handleDidEnterBackground() }
+            }
+        foregroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.handleWillEnterForeground() }
             }
         do {
             try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
@@ -167,17 +175,17 @@ final class DownloadsStore: NSObject, ObservableObject {
     /// Detects HLS by a .m3u8 path or query value. For extensionless HLS use the format overload.
     @discardableResult
     func add(title: String, url: URL, headers: [String: String] = [:],
-             origin: OfflineDownloadOrigin? = nil) -> UUID {
+             origin: OfflineDownloadOrigin? = nil, poster: String = "") -> UUID {
         let lower = url.absoluteString.lowercased()
         let isHLS = url.pathExtension.lowercased() == "m3u8" || lower.contains(".m3u8")
             || (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
                 .contains { $0.value?.lowercased().contains(".m3u8") == true }
-        return add(title: title, url: url, headers: headers, format: isHLS ? .hls : .mp4, origin: origin)
+        return add(title: title, url: url, headers: headers, format: isHLS ? .hls : .mp4, origin: origin, poster: poster)
     }
 
     @discardableResult
     func add(title: String, url: URL, headers: [String: String] = [:],
-             format: OfflineDownloadFormat, origin: OfflineDownloadOrigin? = nil) -> UUID {
+             format: OfflineDownloadFormat, origin: OfflineDownloadOrigin? = nil, poster: String = "") -> UUID {
         let id = UUID()
         var item = OfflineDownload(id: id, title: title.isEmpty ? url.lastPathComponent : title,
                                    sourceURL: url, headers: headers,
@@ -187,6 +195,7 @@ final class DownloadsStore: NSObject, ObservableObject {
         item.sourcePlayerID = origin?.playerID
         item.sourceEpisodeIndex = origin?.episodeIndex
         item.sourceEpisodeURL = origin?.episodeURL
+        item.poster = poster.isEmpty ? nil : poster
         if !["https", "http"].contains(url.scheme?.lowercased() ?? "") || url.host == nil {
             item.state = .failed
             item.errorMessage = "仅支持有效的 HTTP / HTTPS 视频地址。"
@@ -256,6 +265,7 @@ final class DownloadsStore: NSObject, ObservableObject {
                     updated.sourcePlayerID = origin.playerID
                     updated.sourceEpisodeIndex = origin.episodeIndex
                     updated.sourceEpisodeURL = origin.episodeURL
+                    updated.poster = video.poster.isEmpty ? old.poster : video.poster
                     updated.state = .queued
                     updated.progress = 0
                     updated.receivedBytes = 0
@@ -518,10 +528,23 @@ final class DownloadsStore: NSObject, ObservableObject {
                         checks.enter()
                         self.recoverPersistedFile(item.id, url: url) { checks.leave() }
                     } else {
-                        // Keep partial .foreground packages untouched so tapping
-                        // “重新下载” resumes from completed segments.
-                        self.items[index].state = .failed
-                        self.items[index].errorMessage = "下载被中断，已下载分片已保留；点击“重新下载”可继续续传。"
+                        let package = self.rootURL.appendingPathComponent(item.id.uuidString + ".foreground", isDirectory: true)
+                        let hasPartial = FileManager.default.fileExists(atPath: package.path)
+                        let hasOrigin = !(item.sourceVideoID ?? "").isEmpty && !(item.sourcePlayerID ?? "").isEmpty
+                            && item.sourceEpisodeIndex != nil && !(item.sourceEpisodeURL ?? "").isEmpty
+                        if hasPartial && hasOrigin {
+                            self.items[index].state = .failed
+                            self.items[index].errorMessage = "检测到未完成的离线分片，正在自动续传…"
+                            self.autoResumeIDs.insert(item.id)
+                        } else if hasPartial && !self.isLoopback(item.sourceURL) {
+                            self.items[index].state = .queued
+                            self.items[index].errorMessage = nil
+                        } else {
+                            // Keep partial .foreground packages untouched so tapping
+                            // “重新下载” resumes from completed segments.
+                            self.items[index].state = .failed
+                            self.items[index].errorMessage = "下载被中断，已下载分片已保留；点击“重新下载”可继续续传。"
+                        }
                     }
                     self.releaseProxy(item.sourceURL)
                     continue
@@ -551,6 +574,11 @@ final class DownloadsStore: NSObject, ObservableObject {
                 self.isRestoring = false
                 self.persist()
                 for id in self.items.filter({ $0.state == .queued }).map(\.id) { self.start(id) }
+                let autoIDs = self.autoResumeIDs
+                self.autoResumeIDs.removeAll()
+                for id in autoIDs {
+                    Task { @MainActor [weak self] in await self?.retry(id) }
+                }
                 self.finishAllBackgroundEventsIfReady()
             }
         }
@@ -760,12 +788,35 @@ final class DownloadsStore: NSObject, ObservableObject {
         for identifier in Array(finishedEventSessions) { finishBackgroundEventsIfReady(identifier) }
     }
 
-    private func stopForegroundForBackground() {
+    private func handleDidEnterBackground() {
+        guard backgroundTaskID == .invalid else { return }
+        // Ask iOS for the standard background execution window so a short
+        // remainder of an offline transfer can finish after the screen locks.
+        // When the window expires, keep partial fragments and resume later.
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "NiuNiuOfflineDownload") { [weak self] in
+            Task { @MainActor in self?.pauseForegroundForBackgroundExpiration() }
+        }
+    }
+
+    private func handleWillEnterForeground() {
+        endBackgroundTask()
+        resumeAfterBackground()
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        let id = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    private func pauseForegroundForBackgroundExpiration() {
+        endBackgroundTask()
         for task in retryTasks.values { task.cancel() }
         for index in items.indices where (isLoopback(items[index].sourceURL) || items[index].format == .hls || items[index].format == .foregroundHLS) && [.queued, .downloading].contains(items[index].state) {
             let id = items[index].id
-            items[index].state = .failed
-            items[index].errorMessage = "HLS/特殊源仅限前台下载；切后台会停止并保留已下载分片，回到 App 点击“重新下载”可继续续传。"
+            items[index].state = .queued
+            items[index].errorMessage = "后台已暂停，回到 App 后会自动继续下载（已下载分片已保留）。"
             foregroundWorkers[id]?.cancel()
             foregroundRuns[id]?.cancel()
             releaseProxy(items[index].sourceURL)
@@ -774,10 +825,38 @@ final class DownloadsStore: NSObject, ObservableObject {
         persist()
     }
 
-    private func startForeground(_ id: UUID) {
-        guard let index = index(id), UIApplication.shared.applicationState != .background else {
-            stopForegroundForBackground(); return
+    private func resumeAfterBackground() {
+        guard !isRestoring else { return }
+        for item in items where item.state == .queued {
+            guard let index = index(item.id) else { continue }
+            let isForegroundFormat = isLoopback(item.sourceURL) || item.format == .hls || item.format == .foregroundHLS
+            guard isForegroundFormat else {
+                start(item.id)
+                continue
+            }
+            let hasOrigin = !(item.sourceVideoID ?? "").isEmpty && !(item.sourcePlayerID ?? "").isEmpty
+                && item.sourceEpisodeIndex != nil && !(item.sourceEpisodeURL ?? "").isEmpty
+            if hasOrigin {
+                // Re-resolve fresh authorization and reuse the same partial package.
+                items[index].state = .failed
+                autoResumeIDs.insert(item.id)
+            } else if isLoopback(item.sourceURL) {
+                items[index].state = .failed
+                items[index].errorMessage = "下载被中断，已下载分片已保留；点击“重新下载”可继续续传。"
+            } else {
+                start(item.id)
+            }
         }
+        persist()
+        let ids = autoResumeIDs
+        autoResumeIDs.removeAll()
+        for id in ids {
+            Task { @MainActor [weak self] in await self?.retry(id) }
+        }
+    }
+
+    private func startForeground(_ id: UUID) {
+        guard let index = index(id), UIApplication.shared.applicationState != .background else { return }
         let item = items[index]
         let hlsFormat = item.format != .mp4
         let package = rootURL.appendingPathComponent(id.uuidString + ".foreground", isDirectory: true)
@@ -1009,8 +1088,18 @@ extension DownloadsStore: @preconcurrency URLSessionDownloadDelegate, @preconcur
 
 @MainActor struct DownloadsView: View {
     @ObservedObject private var store = DownloadsStore.shared
+    @EnvironmentObject private var library: LibraryStore
     @State private var selection: OfflinePlaybackSelection?
     @State private var playbackError: String?
+
+    private func posterURL(_ item: OfflineDownload) -> String {
+        if let poster = item.poster, !poster.isEmpty { return poster }
+        if let videoID = item.sourceVideoID, !videoID.isEmpty {
+            if let saved = library.history.first(where: { $0.id == videoID }), !saved.poster.isEmpty { return saved.poster }
+            if let saved = library.favorites.first(where: { $0.id == videoID }), !saved.poster.isEmpty { return saved.poster }
+        }
+        return ""
+    }
 
     var body: some View {
         NavigationStack {
@@ -1023,57 +1112,71 @@ extension DownloadsStore: @preconcurrency URLSessionDownloadDelegate, @preconcur
                     Text("暂无离线视频，在视频详情中添加下载。").foregroundColor(.secondary)
                 }
                 ForEach(store.items) { item in
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(item.title).font(.headline)
-                        HStack {
-                            Text(item.state.label)
-                            Spacer()
-                            Text(item.format.rawValue.uppercased())
-                            if item.state == .completed || (item.state == .downloading && item.expectedBytes != nil) {
-                                Text("\(Int(item.displayProgress * 100))%")
-                            }
-                        }.font(.caption).foregroundColor(.secondary)
-                        if item.state == .downloading {
-                            if let expected = item.expectedBytes, expected > 0 {
-                                ProgressView(value: item.displayProgress)
-                                Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)
-                                     + " / " + ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))
-                                    .font(.caption).foregroundColor(.secondary)
-                            } else {
-                                ProgressView()
-                                Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)
-                                     + (item.format != .mp4 ? " · 正在获取总大小…" : ""))
-                                    .font(.caption).foregroundColor(.secondary)
-                            }
-                        } else if item.state == .completed, let expected = item.expectedBytes, expected > 0 {
-                            Text("总大小 " + ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))
-                                .font(.caption).foregroundColor(.secondary)
-                        }
-                        if let error = item.errorMessage {
-                            Text(error).font(.footnote).foregroundColor(.red).textSelection(.enabled)
-                        }
-                        HStack {
-                            if item.state == .completed {
-                                Button { play(item) } label: {
-                                    Label("离线播放", systemImage: "play.circle")
+                    HStack(alignment: .top, spacing: 12) {
+                        PosterThumbnail(url: posterURL(item))
+                            .frame(width: 54, height: 72)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay {
+                                if item.format != .mp4 {
+                                    Text("HLS").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                                        .padding(.horizontal, 4).padding(.vertical, 2)
+                                        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 3))
+                                        .padding(3)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                                 }
                             }
-                            if item.state == .queued || item.state == .downloading {
-                                Button("取消", role: .cancel) { store.cancel(item.id) }
-                            }
-                            if item.state == .failed || item.state == .cancelled {
-                                if store.retryingIDs.contains(item.id) {
-                                    ProgressView("重新解析…")
-                                    Button("取消重试") { store.cancelRetry(item.id) }
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(item.title).font(.headline)
+                            HStack {
+                                Text(item.state.label)
+                                Spacer()
+                                Text(item.format.rawValue.uppercased())
+                                if item.state == .completed || (item.state == .downloading && item.expectedBytes != nil) {
+                                    Text("\(Int(item.displayProgress * 100))%")
+                                }
+                            }.font(.caption).foregroundColor(.secondary)
+                            if item.state == .downloading {
+                                if let expected = item.expectedBytes, expected > 0 {
+                                    ProgressView(value: item.displayProgress)
+                                    Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)
+                                         + " / " + ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))
+                                        .font(.caption).foregroundColor(.secondary)
                                 } else {
-                                    Button("重新下载") {
-                                        Task { @MainActor in await store.retry(item.id) }
-                                    }.disabled(store.isRestoring)
+                                    ProgressView()
+                                    Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)
+                                         + (item.format != .mp4 ? " · 正在获取总大小…" : ""))
+                                        .font(.caption).foregroundColor(.secondary)
                                 }
+                            } else if item.state == .completed, let expected = item.expectedBytes, expected > 0 {
+                                Text("总大小 " + ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))
+                                    .font(.caption).foregroundColor(.secondary)
                             }
-                            Spacer()
-                            Button("删除", role: .destructive) { store.delete(item.id) }
-                        }.buttonStyle(.borderless)
+                            if let error = item.errorMessage {
+                                Text(error).font(.footnote).foregroundColor(.red).textSelection(.enabled)
+                            }
+                            HStack {
+                                if item.state == .completed {
+                                    Button { play(item) } label: {
+                                        Label("离线播放", systemImage: "play.circle")
+                                    }
+                                }
+                                if item.state == .queued || item.state == .downloading {
+                                    Button("取消", role: .cancel) { store.cancel(item.id) }
+                                }
+                                if item.state == .failed || item.state == .cancelled {
+                                    if store.retryingIDs.contains(item.id) {
+                                        ProgressView("重新解析…")
+                                        Button("取消重试") { store.cancelRetry(item.id) }
+                                    } else {
+                                        Button("重新下载") {
+                                            Task { @MainActor in await store.retry(item.id) }
+                                        }.disabled(store.isRestoring)
+                                    }
+                                }
+                                Spacer()
+                                Button("删除", role: .destructive) { store.delete(item.id) }
+                            }.buttonStyle(.borderless)
+                        }
                     }.padding(.vertical, 6)
                 }
             }
