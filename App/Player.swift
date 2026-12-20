@@ -127,6 +127,13 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
             // FFmpeg HTTP AVOptions belong to FORMAT, never PLAYER or CODEC.
             options.setFormatOptionValue(headerOptions.block, forKey: "headers")
         }
+        if url.isFileURL {
+            // Local offline HLS (local.m3u8 + relative segments/keys) needs
+            // FFmpeg's file/crypto protocols and arbitrary local extensions
+            // (.ts/.key/.m4s); mirror the options used by the download probe.
+            options.setFormatOptionValue("file,crypto,data", forKey: "protocol_whitelist")
+            options.setFormatOptionValue("ALL", forKey: "allowed_extensions")
+        }
         let output = IJKSampleBufferView(frame: .zero)
         guard let candidate = IJKSampleBufferView.makePlayer(url: url, options: options, renderer: output) else {
             error = "阶段 initialize · domain IJKMediaFramework · code initialization-failed"

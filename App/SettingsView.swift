@@ -218,7 +218,7 @@ struct SettingsView: View {
             }
             // SettingActivity compares newest_android to the APK version, not the port's build number.
             let newest = version.text("newest_android")
-            let hasNew = try compareVersions(newest, "1.7.3") > 0
+            let hasNew = try compareVersions(newest, "1.7.4") > 0
             if hasNew, let update = serverConfig["pop_up_update"] as? [String: Any] {
                 updateNotice = SettingsUpdate(update)
             } else {
