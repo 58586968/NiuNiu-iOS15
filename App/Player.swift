@@ -44,6 +44,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
     private var pipStartTimeout: Task<Void, Never>?
     private var skipCompletion: (() -> Void)?
     private var skipTimeout: Task<Void, Never>?
+    private var seekAckTimeout: Task<Void, Never>?
     private static var pipOwner: PlaybackController?
     let airPlayStatus = "系统路由按钮可选择音频设备；当前 IJK 未实现 AirPlay 视频远程投送。视频可使用系统屏幕镜像。"
 
@@ -118,9 +119,9 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
         let options = IJKFFOptions.byDefault()!
         options.showHudView = false
         options.setPlayerOptionIntValue(videoToolboxEnabled ? 1 : 0, forKey: "videotoolbox")
-        // Local offline HLS (m3u8 + segments) seeks much faster to the nearest
-        // keyframe; online streams keep frame-accurate seek.
-        options.setPlayerOptionIntValue(url.isFileURL ? 0 : 1, forKey: "enable-accurate-seek")
+        // Keyframe seek avoids decoding every frame from the previous keyframe;
+        // the small position difference is acceptable and feels much snappier.
+        options.setPlayerOptionIntValue(0, forKey: "enable-accurate-seek")
         // Official software vout converts other AVFrame formats to this I420
         // output; the ObjC bridge interleaves the real chroma planes to NV12.
         options.setPlayerOptionIntValue(Int64(0x30323449), forKey: "overlay-format")
@@ -167,6 +168,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
             guard let self, self.renderer === output, self.isSeeking,
                   self.nativeSeekTarget == nil, self.seekCompleted,
                   self.seekVideoSerial == serial else { return }
+            self.seekAckTimeout?.cancel(); self.seekAckTimeout = nil
             self.seekFrameAcknowledged = true
             if let core = self.core { self.refresh(core) }
         }
@@ -209,6 +211,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
 
     func seek(_ seconds: Double) {
         guard seconds.isFinite, let core else { return }
+        seekAckTimeout?.cancel(); seekAckTimeout = nil
         seekGeneration &+= 1
         // Pinned ffp_seek_to_l at >=duration emits COMPLETED without executing
         // a seek or issuing SEEK_COMPLETE. Never submit that special EOF path.
@@ -373,6 +376,22 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
                 if serial >= 0 { renderer?.confirmSeek(serial: serial) }
                 seekCompleted = true
                 stage = "playback"
+                if serial >= 0 {
+                    let generation = seekGeneration
+                    seekAckTimeout?.cancel()
+                    // Never freeze the renderer clock indefinitely if IJK never
+                    // emits the exact matching serial frame; release the gate
+                    // shortly after the native seek actually completed.
+                    seekAckTimeout = Task { @MainActor [weak self, weak candidate] in
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        guard !Task.isCancelled, let self, let candidate, self.core === candidate,
+                              self.seekGeneration == generation, self.isSeeking,
+                              !self.seekFrameAcknowledged else { return }
+                        self.renderer?.cancelSeek()
+                        self.seekFrameAcknowledged = true
+                        self.refresh(candidate)
+                    }
+                }
             }
         case .IJKMPMoviePlayerPlaybackDidFinish:
             // Suppress only natural completion; decoder/network failures remain visible.
@@ -449,6 +468,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
         guard seconds.isFinite, seconds >= 0 else { return }
         if isSeeking {
             if seekFrameAcknowledged {
+                seekAckTimeout?.cancel(); seekAckTimeout = nil
                 seekTarget = nil
                 isSeeking = false
             }
@@ -471,6 +491,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
     }
 
     private func releaseCore() {
+        seekAckTimeout?.cancel(); seekAckTimeout = nil
         seekGeneration &+= 1
         trafficSample = nil
         networkMegabytesPerSecond = nil
