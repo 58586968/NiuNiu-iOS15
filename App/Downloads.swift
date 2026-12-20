@@ -1230,7 +1230,7 @@ private struct OfflinePlaybackSelection: Identifiable {
     }
 
     private func seek(_ seconds: Double) {
-        guard playback.isReady, playback.duration > 0, !playback.isSeeking else { return }
+        guard playback.isReady, playback.duration > 0 else { return }
         playback.seek(min(playback.duration, max(0, seconds)))
         interaction.show()
     }

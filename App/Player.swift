@@ -118,7 +118,9 @@ final class PlaybackController: NSObject, ObservableObject, AVPictureInPictureCo
         let options = IJKFFOptions.byDefault()!
         options.showHudView = false
         options.setPlayerOptionIntValue(videoToolboxEnabled ? 1 : 0, forKey: "videotoolbox")
-        options.setPlayerOptionIntValue(1, forKey: "enable-accurate-seek")
+        // Local offline HLS (m3u8 + segments) seeks much faster to the nearest
+        // keyframe; online streams keep frame-accurate seek.
+        options.setPlayerOptionIntValue(url.isFileURL ? 0 : 1, forKey: "enable-accurate-seek")
         // Official software vout converts other AVFrame formats to this I420
         // output; the ObjC bridge interleaves the real chroma planes to NV12.
         options.setPlayerOptionIntValue(Int64(0x30323449), forKey: "overlay-format")
